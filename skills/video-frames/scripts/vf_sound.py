@@ -383,8 +383,8 @@ def cmd_picture(args) -> int:
 
 # -------------------------------------------------------------------- speakers
 
-def find_voices(samples, count) -> list:
-    """[(start, end, letter)] by time, the letters given in order of first appearance."""
+def split_voices(samples, count) -> list:
+    """[(start, end, number)] by time, as the diarizer finds them."""
     so = sherpa()
     config = so.OfflineSpeakerDiarizationConfig(
         segmentation=so.OfflineSpeakerSegmentationModelConfig(
@@ -396,11 +396,66 @@ def find_voices(samples, count) -> list:
     if not config.validate():
         raise YtFramesError("the speaker models could not be loaded")
     found = so.OfflineSpeakerDiarization(config).process(samples).sort_by_start_time()
-    letters, turns = {}, []
-    for s in found:
-        n = letters.setdefault(s.speaker, len(letters))
-        turns.append((round(s.start, 2), round(s.end, 2), n))
-    return turns
+    return [(round(s.start, 2), round(s.end, 2), s.speaker) for s in found]
+
+
+def voice_printer(samples):
+    """A function (start, end) -> voice print of length 1."""
+    import numpy as np
+    so = sherpa()
+    tool = so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(model=model_file("voice"), num_threads=threads()))
+
+    def printed(a: float, b: float):
+        stream = tool.create_stream()
+        stream.accept_waveform(RATE, samples[int(a * RATE):int(b * RATE)])
+        stream.input_finished()
+        v = np.array(tool.compute(stream))
+        return v / (np.linalg.norm(v) or 1.0)
+    return printed
+
+
+def join_voices(samples, turns: list, count: int) -> list:
+    """Join the voices found until `count` are left, the cheapest pair first (Ward's method).
+
+    The cost grows with the time both have spoken. So a jingle or a laugh is taken up by
+    somebody, where a plain cut at `count` voices keeps it and joins two people instead."""
+    import numpy as np
+    printed, groups = voice_printer(samples), {}
+    for n, (a, b, k) in enumerate(turns):
+        free = [(a, b)]
+        for c, d, m in turns:
+            if m != k and d > a and c < b:
+                free = [q for x, y in free for q in ((x, min(y, c)), (max(x, d), y)) if q[1] > q[0]]
+        x, y = max(free, key=lambda q: q[1] - q[0], default=(a, a))
+        if y - x >= 0.5:
+            weight = min(y - x, 10.0)
+            total, time = groups.get(k, (0.0, 0.0))
+            groups[k] = (total + weight * printed(x, min(y, x + 20.0)), time + weight)
+    into = {k: k for _, _, k in turns}
+    while len(groups) > count:
+        _, one, two = min((v * w / (v + w) * float(np.sum((s / v - t / w) ** 2)), i, j)
+                          for i, (s, v) in groups.items() for j, (t, w) in groups.items() if i < j)
+        (s, v), (t, w) = groups[one], groups.pop(two)
+        groups[one] = (s + t, v + w)
+        into = {k: one if g == two else g for k, g in into.items()}
+    if groups:                                           # voices too short for a print go to whoever speaks next to them
+        sure = [t for t in turns if into[t[2]] in groups]
+        for k in {k for k in into if into[k] not in groups}:
+            a, b = next((a, b) for a, b, m in turns if m == k)
+            into[k] = into[min(sure, key=lambda t: max(t[0] - b, a - t[1]))[2]]
+    return [(a, b, into[k]) for a, b, k in turns]
+
+
+def find_voices(samples, count) -> list:
+    """[(start, end, number)] by time, the numbers given in order of first appearance."""
+    turns = split_voices(samples, None)
+    if count and turns:
+        if len({t[2] for t in turns}) >= count:
+            turns = join_voices(samples, turns, count)
+        else:
+            turns = split_voices(samples, count)
+    numbers = {}
+    return [(a, b, numbers.setdefault(k, len(numbers))) for a, b, k in turns]
 
 
 def letter(n: int) -> str:
@@ -438,16 +493,8 @@ def two_people(samples, turns: list, who: str) -> list:
         pieces = [pieces[int(i)] for i in np.linspace(0, len(pieces) - 1, 40)]
     if len(pieces) < 6:
         return []
-    so = sherpa()
-    tool = so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(model=model_file("voice"), num_threads=threads()))
-    prints = []
-    for a, b in pieces:
-        stream = tool.create_stream()
-        stream.accept_waveform(RATE, samples[int(a * RATE):int(b * RATE)])
-        stream.input_finished()
-        v = np.array(tool.compute(stream))
-        prints.append(v / (np.linalg.norm(v) or 1.0))
-    prints = np.array(prints)
+    printed = voice_printer(samples)
+    prints = np.array([printed(a, b) for a, b in pieces])
     like = prints @ prints.T
     one, two = prints[list(np.unravel_index(like.argmin(), like.shape))]
     for _ in range(20):

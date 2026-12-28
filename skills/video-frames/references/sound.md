@@ -54,9 +54,11 @@ For interviews, debates, panels, lectures with questions. Not for one speaker.
 
 What to expect, measured on nine clips of real talk shows, news and debates it was not
 adjusted to (VoxConverse, 2 to 6 speakers): with `--count`, 5% of the speech went to the wrong
-person on average, from 0% to 18% by clip; without it 9%, and the number of voices was right in
+person on average, from 0% to 16% by clip; without it 9%, and the number of voices was right in
 only 3 of 9. In four transcribed clips the right person got 78%, 89%, 99.7% and 100% of the
-words; in two Korean conversations put together from read sentences, 98%.
+words. In real Korean: 1% in a studio debate of three, 0% to 5% in four phone calls, 12% in a call between two
+people of the same age and sex, 10% in a lively show of three women with music under it. Similar voices are the hard case: there,
+check every short line (a question, "아, 네") against the screen.
 
 - Short interjections, people talking over each other, and the word or two around a change
   of speaker go wrong most. Before you attribute a claim that matters, read the lines around it: does it

@@ -63,6 +63,7 @@ ASR_NAME = "asr.json"            # written by `transcribe`; never accepted from 
 ASR_TEXT = "asr_by_frame.txt"
 SPEAKERS_NAME = "speakers.json"  # written by `vf_sound.py speakers`; never accepted from an archive
 ASR_MODEL = "large-v3-turbo"
+VAD_LEVEL = 0.015                # see quiet_vad
 UNSURE = 0.4                     # words the recognizer gave a lower probability get a "(?)"
 MAX_FILE_BYTES = 60 * 1024 * 1024
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
@@ -622,6 +623,43 @@ def asr_segment(seg) -> dict:
             "raw": [w.word for w in seg.words or [] if w.word.strip()]}
 
 
+def quiet_vad() -> None:
+    """Let the recognizer's speech detector hear every sound at the same modest level.
+
+    It takes loud narrow-band speech (a phone call, an old recording) for noise and drops it:
+    in one call it kept 5 of 300 seconds. The same sound turned down is recognized. Only
+    the detector gets the quieter copy, the words are read from the original."""
+    import numpy as np
+    from faster_whisper import transcribe as inner
+    detect = getattr(inner, "get_speech_timestamps", None)
+    if detect is None or getattr(detect, "quiet", False):
+        return
+
+    def quieter(audio, *rest, **options):
+        n = len(audio) // 320
+        if n:
+            level = float(np.percentile(np.sqrt((audio[:n * 320].reshape(n, 320) ** 2).mean(1)), 95))
+            if level > VAD_LEVEL:
+                audio = audio * np.float32(VAD_LEVEL / level)
+        return detect(audio, *rest, **options)
+    quieter.quiet = True
+    inner.get_speech_timestamps = quieter
+
+
+def wordless(segments: list, samples, longest: float = 5.0) -> list:
+    """[(start, end)] of the stretches that are not quiet and yet have no words."""
+    import numpy as np
+    n = len(samples) // 1600
+    if not n:
+        return []
+    db = 20 * np.log10(np.sqrt((samples[:n * 1600].reshape(n, 1600) ** 2).mean(1)) + 1e-6)
+    loud = np.convolve(db, np.ones(10) / 10, mode="same") > np.percentile(db, 95) - 20
+    for seg in segments:
+        loud[max(0, int(seg["t"] * 10) - 5):int((seg["t"] + seg["d"]) * 10) + 6] = False
+    edges = np.flatnonzero(np.diff(np.concatenate([[False], loud, [False]]).astype(int)))
+    return [(a / 10, b / 10) for a, b in zip(edges[::2], edges[1::2]) if (b - a) / 10 >= longest]
+
+
 def cmd_transcribe(args) -> int:
     bundle = Path(args.dir)
     if args.discard:
@@ -669,6 +707,7 @@ def cmd_transcribe(args) -> int:
     samples = decode_audio(path, first, last)
     print(f"transcribing {fmt_ts(len(samples) / 16000)} of sound with {args.model}, {len(terms)} hint term(s) ...",
           flush=True)
+    quiet_vad()
     try:
         found, info = model.transcribe(samples, language=lang, hotwords=", ".join(terms) or None, beam_size=5,
                                        word_timestamps=True, vad_filter=True, condition_on_previous_text=False)
@@ -682,6 +721,7 @@ def cmd_transcribe(args) -> int:
                 print(f"  ... {fmt_ts(base + first + told)}", flush=True)
     except ValueError as exc:
         raise YtFramesError(f"the recognizer refused the request: {str(exc)[:300]}") from None
+    missing = wordless(segments, samples)
     snap_to_sound(segments, samples)
     segments = split_lines(segments)
     for seg in segments:                                 # from the decoded span's clock to the video's
@@ -692,6 +732,11 @@ def cmd_transcribe(args) -> int:
         seg["t"] = seg["w"][0][0] if seg["w"] else round(seg["t"] + base + first, 2)
         seg["d"] = round(max(0.0, end - seg["t"]), 2)
     segments.sort(key=lambda s: s["t"])
+    lost = sum(b - a for a, b in missing)
+    if lost >= max(10.0, 0.05 * len(samples) / 16000):
+        some = ", ".join(f"{fmt_ts(a + base + first)} - {fmt_ts(b + base + first)}" for a, b in missing[:8])
+        print(f"! {fmt_ts(lost)} of sound that is not quiet got no words: {some}{' ...' if len(missing) > 8 else ''}. "
+              "Music and noise do that, and so does speech that was missed: look at the screen there, and do not say nobody spoke")
     if not segments:
         print("no speech was found in this span; nothing was saved")
         return 0

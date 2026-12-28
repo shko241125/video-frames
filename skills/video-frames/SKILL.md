@@ -170,6 +170,9 @@ You are the one who can read the screen, so give the recognizer what you read:
 3. Read `asr_by_frame.txt`. All other commands now use these words in place of
    the video's captions; `transcribe <dir> --discard` goes back.
 
+A line `! 2:38 of sound that is not quiet got no words` names stretches of music or
+noise, or of speech that was missed. Look at the screen there, and tell the user what you could not read.
+
 If the package or the model cannot be fetched, say so and continue with the
 captions there are. Do not try other download sites.
 
