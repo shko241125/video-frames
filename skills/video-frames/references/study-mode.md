@@ -131,6 +131,9 @@ keeps their schedule; attach `study.json` with the bundle next time to continue.
 deck holds frames and sound of someone else's video: for their own study, not for
 sharing.
 
+If they keep a video library, add this video with `--study study.json` (`references/library.md`),
+so that a later video can say what they already know.
+
 Report honestly: how many were right at the first try, which they put right after a
 hint, what is still weak, with times to rewatch. Ten good cards beat forty; offer more instead of adding them.
 

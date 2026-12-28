@@ -51,6 +51,8 @@ that contains them is refused.
   by frame in memory; the manifest and `transcript.*` are not changed.
 - `asr_by_frame.txt`: its text grouped like `captions_by_frame.txt`. `(?)` follows
   a word with probability under 0.4.
+- `speakers.json`: written by `vf_sound.py speakers`: `turns` as [start, end, letter] and
+  `names` by letter. Like `asr.json` it is made on this machine and refused in an archive.
 
 Word times are approximate. The recognizer tends to date the first word after a
 pause too early, so `transcribe` moves such words to where the sound begins, and

@@ -339,6 +339,16 @@ _STOP = set("the a an and or of to in on for is are was were be been it its that
             "그 이 저 것 거 수 좀 더 네 예 자 뭐 그래서 그리고 그런데 근데 하는 있는 있습니다 합니다 됩니다 이제 그냥 어 음".split())
 
 
+def loudness(samples, rate: int = 16000):
+    """Per HOP: loudness in dB."""
+    import numpy as np
+    hop, width = int(rate * HOP), 1024
+    count = max(1, len(samples) // hop)
+    total = np.concatenate([[0.0], np.cumsum(np.concatenate([samples, np.zeros(width)]).astype(np.float64) ** 2)])
+    at = np.arange(count) * hop
+    return 10 * np.log10((total[at + width] - total[at]) / width + 1e-10)
+
+
 def loudness_and_pitch(samples, rate: int = 16000):
     """Per HOP: loudness in dB and voice pitch in semitones (nan where there is no voice)."""
     import numpy as np

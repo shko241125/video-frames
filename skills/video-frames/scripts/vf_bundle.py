@@ -7,7 +7,7 @@
     vf_bundle.py find DIR "words" [--max 20]
     vf_bundle.py frames DIR START END
     vf_bundle.py zoom DIR START END [--cols 2] [--max 6] [-o OUT.jpg]
-    vf_bundle.py strip DIR START END [--cols 4] [--max 20] [-o OUT.jpg]
+    vf_bundle.py strip DIR START END [--box x0,y0,x1,y1] [--cols 4] [--max 20] [-o OUT.jpg]
     vf_bundle.py still DIR TIME [-o OUT.jpg]
     vf_bundle.py crop DIR FRAME [--box x0,y0,x1,y1] [-o OUT.jpg]
     vf_bundle.py transcribe DIR [--terms FILE] [--lang ko] [--start T --end T]
@@ -61,6 +61,7 @@ ALLOWED = [
 ]
 ASR_NAME = "asr.json"            # written by `transcribe`; never accepted from an archive
 ASR_TEXT = "asr_by_frame.txt"
+SPEAKERS_NAME = "speakers.json"  # written by `vf_sound.py speakers`; never accepted from an archive
 ASR_MODEL = "large-v3-turbo"
 UNSURE = 0.4                     # words the recognizer gave a lower probability get a "(?)"
 MAX_FILE_BYTES = 60 * 1024 * 1024
@@ -249,6 +250,24 @@ def _segments(bundle: Path, manifest: dict) -> list:
     return [s for s in data if isinstance(s, dict) and "t" in s and "text" in s]
 
 
+def read_speakers(bundle: Path) -> dict:
+    """{'turns': [(start, end, letter)], 'names': {letter: name}}, empty when nobody looked."""
+    path = bundle / SPEAKERS_NAME
+    if not path.is_file():
+        return {"turns": [], "names": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["turns"] = [(float(a), float(b), str(k)) for a, b, k in data["turns"]]
+        data["names"] = {str(k): str(v) for k, v in data["names"].items()}
+        return data
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise YtFramesError(f"{SPEAKERS_NAME} cannot be read; run vf_sound.py speakers again") from None
+
+
+def speaker_label(data: dict, who) -> str:
+    return data["names"].get(who) or f"voice {who or '?'}"
+
+
 def frame_at(manifest: dict, t: float) -> dict:
     """The kept frame on screen at time t (the last one at or before t)."""
     frames = manifest["frames"]
@@ -345,6 +364,10 @@ def print_plan(bundle: Path, manifest: dict, report=None, sheet_no=None) -> None
     else:
         print("CAPTIONS  none" + (" yet: transcribe the sound to learn what was said" if audio.get("available") else
                                   ": there is no record of what was said, only of what was shown"))
+    who = read_speakers(bundle)
+    if who["turns"]:
+        print("SPEAKERS  " + ", ".join(f"{k} = {speaker_label(who, k)}" for k in sorted({t[2] for t in who["turns"]}))
+              + ": vf_sound.py dialogue DIR prints who said what")
     for note in manifest.get("notes") or []:
         if tr.get("kind") == "asr" and note.startswith("No captions were available, but the sound"):
             continue                                     # done
@@ -871,6 +894,27 @@ def cmd_still(args) -> int:
     return 0
 
 
+def parse_box(text: str) -> list:
+    try:
+        box = [float(v) for v in text.split(",")]
+    except ValueError:
+        box = []
+    if len(box) != 4 or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1):
+        raise YtFramesError("--box is x0,y0,x1,y1 as fractions of the picture, e.g. 0.1,0.5,0.6,0.9")
+    return box
+
+
+def enlarge_part(path: Path, box: list) -> None:
+    from PIL import Image
+    with Image.open(path) as im:
+        size = im.size
+        part = im.convert("RGB").crop((int(box[0] * size[0]), int(box[1] * size[1]),
+                                       max(int(box[0] * size[0]) + 1, int(box[2] * size[0])),
+                                       max(int(box[1] * size[1]) + 1, int(box[3] * size[1]))))
+    scale = min(size[0] / part.width, size[1] / part.height)
+    part.resize((max(1, int(part.width * scale)), max(1, int(part.height * scale))), Image.LANCZOS).save(path)
+
+
 def cmd_strip(args) -> int:
     bundle = Path(args.dir)
     manifest = load(bundle)
@@ -890,7 +934,8 @@ def cmd_strip(args) -> int:
     kept_by_tick = {fr["tick"]: fr for fr in manifest["frames"]}
     segments = _segments(bundle, manifest)
     tick_len = 1.0 / smp["fps"]
-    out = Path(args.out) if args.out else bundle / f"strip_{first:06d}_{last:06d}.jpg"
+    box = parse_box(args.box) if args.box else None
+    out = Path(args.out) if args.out else bundle / f"strip_{first:06d}_{last:06d}{'_part' if box else ''}.jpg"
     with tempfile.TemporaryDirectory(prefix="vf_strip_") as tmp:
         files = proxy_frames(proxy, first, last, Path(tmp))
         tiles = []
@@ -901,6 +946,8 @@ def cmd_strip(args) -> int:
             label = _tick_label(manifest, tick)
             if tick in kept_by_tick:
                 label += f"   = kept #{kept_by_tick[tick]['n']:03d}"
+            if box:
+                enlarge_part(files[tick - first], box)
             tiles.append({"path": files[tick - first], "label": label, "text": said})
         cols = max(1, min(args.cols, len(tiles)))
         rows = -(-len(tiles) // cols)
@@ -1033,12 +1080,7 @@ def cmd_crop(args) -> int:
     if not fr.get("file") or not (bundle / fr["file"]).is_file():
         raise YtFramesError(f"the full-size picture of frame #{number} is not in this folder")
     if args.box:
-        try:
-            box = [float(v) for v in args.box.split(",")]
-        except ValueError:
-            box = []
-        if len(box) != 4 or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1):
-            raise YtFramesError("--box is x0,y0,x1,y1 as fractions of the picture, e.g. 0.1,0.5,0.6,0.9")
+        box = parse_box(args.box)
         what = "the given region"
     else:
         box = fr.get("changed_box")
@@ -1104,6 +1146,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("end")
     a.add_argument("--cols", type=int, default=4)
     a.add_argument("--max", type=int, default=20)
+    a.add_argument("--box", default=None, help="only this part, enlarged: x0,y0,x1,y1 as fractions of the picture, "
+                                               "e.g. the camera picture in the corner")
     a.add_argument("--caption-lines", type=int, default=3)
     a.add_argument("--font", default=None)
     a.add_argument("-o", "--out", default=None)
