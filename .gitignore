@@ -18,3 +18,7 @@ ytframes_out/
 *.pkl
 
 band_*.png
+
+# Paired local runs and generated reports
+controls/
+*_vf_control/

@@ -1008,6 +1008,9 @@ def cmd_transcribe(args) -> int:
     if cut:
         print(f"note: the hint is full; {len(cut)} term(s) at the end were not used: {', '.join(cut[:8])}")
     lang = args.lang or (manifest["source"].get("language") or "").split("-")[0] or None
+    if not args.lang and lang:
+        from faster_whisper.tokenizer import _LANGUAGE_CODES
+        lang = lang.lower() if lang.lower() in _LANGUAGE_CODES else None
     samples = decode_audio(path, first, last)
     print(f"transcribing {fmt_ts(len(samples) / 16000)} of sound with {args.model}, {len(terms)} hint term(s) ...",
           flush=True)

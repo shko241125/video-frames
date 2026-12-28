@@ -565,6 +565,10 @@ def cmd_speakers(args) -> int:
     print(f"listening to {fmt_ts(len(samples) / RATE)} of sound ...", file=sys.stderr, flush=True)
     raw = find_voices(samples, args.count)
     if not raw:
+        if getattr(args, "allow_empty", False):
+            path.write_text(json.dumps(dict(schema=1,count_given=args.count,turns=[],names={})))
+            print("No voice detected.")
+            return 0
         raise YtFramesError("no voice was found in the sound")
     turns = [(round(a + smp["start"], 2), round(b + smp["start"], 2), letter(k)) for a, b, k in raw]
     if path.is_file() and '"names": {}' not in path.read_text(encoding="utf-8", errors="replace"):
@@ -739,6 +743,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--set", action="append", metavar="START-END=LETTER", help="correct one span; a new letter is a new person, - is nobody")
     a.add_argument("--discard", action="store_true", help="forget the speakers")
     a.add_argument("-o", "--out", help="where the sheet goes (default speakers.jpg in DIR)")
+    a.add_argument("--allow-empty", action="store_true", help="record no turns when no voice is detected")
     a.set_defaults(func=cmd_speakers)
     a = sub.add_parser("dialogue", help="what each speaker said, in order")
     a.add_argument("dir")

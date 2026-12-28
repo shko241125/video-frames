@@ -35,7 +35,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-__version__ = "3.7.1"
+__version__ = "3.8.1"
 SCHEMA = "video-frames/3"
 
 # Change detection compares two grayscale thumbnails of each frame: a coarse one
@@ -320,6 +320,26 @@ def choose_subtitle(info: dict, prefs: list):
     return None
 
 
+def comparison_track(info: dict):
+    """Prefer untranslated automatic captions in the language of the soundtrack."""
+    lang = (info.get("language") or "").split("-")[0].casefold()
+    tracks = {}
+    for key,formats in (info.get("automatic_captions") or {}).items():
+        if lang and key.split("-")[0].casefold() != lang:
+            continue
+        if formats and all(isinstance(f, dict) and "tlang=" not in str(f.get("url","")) for f in formats):
+            tracks[key] = formats
+    if lang or len({k.split("-")[0].casefold() for k in tracks}) == 1:
+        auto = choose_subtitle(dict(info, subtitles={}, automatic_captions=tracks), [])
+        if auto:
+            return auto
+    if lang:
+        manual = choose_subtitle(dict(info, automatic_captions={}), [])
+        if manual and manual[0].split("-")[0].casefold() == lang:
+            return manual
+    return None
+
+
 _NETWORK_HINTS = ("unable to connect", "proxy", "timed out", "getaddrinfo", "name or service not known",
                   "temporary failure in name resolution", "connection refused", "network is unreachable",
                   "connection reset")
@@ -348,14 +368,13 @@ def _friendly_download_error(exc: Exception) -> str:
     if any(hint in low for hint in _NETWORK_HINTS):
         return ("this machine could not connect to the video site (network, firewall or proxy). "
                 f"Details: {short}")
-    if "403" in low and "forbidden" in low:
-        return ("SITE REFUSED (403): bring the downloader up to date, then try once more: "
-                f"pip install -U \"yt-dlp[default]\" deno. Details: {short}")
+    if "403" in low or "429" in low:
+        return "SITE REFUSED: download stopped. Use an authorized local copy if available."
     return short or exc.__class__.__name__
 
 
 def fetch(url: str, workdir: Path, height: int, prefs: list, max_duration: float, want_subs: bool,
-          want_audio: bool = True):
+          want_audio: bool = True, *, precision: bool = False):
     """Download the picture, the sound and one caption track. Returns (video, meta, subs, sub_info)."""
     try:
         import yt_dlp  # noqa: WPS433 - optional dependency, only needed for URLs
@@ -363,6 +382,10 @@ def fetch(url: str, workdir: Path, height: int, prefs: list, max_duration: float
         raise YtFramesError("the yt-dlp package is needed for URLs: pip install -U \"yt-dlp[default]\" deno") from None
 
     opts = build_ydl_opts(workdir, height, want_audio)
+    if precision:
+        # Prefer H.264 at equal resolution on the M1. Never read browser cookies.
+        opts.update(cachedir=False, retries=0, fragment_retries=0, extractor_retries=0,
+                    js_runtimes={"node": {}, "deno": {}}, format_sort=["res:1080", "vcodec:h264"])
     try:
         with yt_dlp.YoutubeDL({**opts, "skip_download": True}) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -398,6 +421,9 @@ def fetch(url: str, workdir: Path, height: int, prefs: list, max_duration: float
 
     subs, sub_info = None, None
     choice = choose_subtitle(info, prefs) if want_subs else None
+    if precision and want_subs:
+        # An ASR comparison needs the original auto track even when manual subtitles exist.
+        choice = comparison_track(info)
     if choice:
         lang, kind = choice
         sub_opts = {**opts, "skip_download": True, "subtitleslangs": [lang],
@@ -407,7 +433,7 @@ def fetch(url: str, workdir: Path, height: int, prefs: list, max_duration: float
         try:
             with yt_dlp.YoutubeDL(sub_opts) as ydl:
                 ydl.process_ie_result(copy.deepcopy(page), download=True)
-            found = sorted(workdir.glob("subs.*"))
+            found = sorted(p for p in workdir.glob("subs.*") if p.suffix in {".json3", ".srt", ".vtt"})
             if found:
                 subs, sub_info = found[0], {"lang": lang, "kind": kind}
         except Exception as exc:  # captions are optional: keep going without them
@@ -2411,6 +2437,25 @@ def _has_audio(video: Path) -> bool:
     return bool(proc.stdout.strip())
 
 
+def copy_audio(video: Path, bundle: Path, span: float) -> dict:
+    """Preserve YouTube's first Opus or AAC stream for local transcription."""
+    import av
+    with av.open(str(video)) as container:
+        if not container.streams.audio:
+            return {"available": False, "reason": "no audio stream"}
+        stream = container.streams.audio[0]
+        codec, rate = stream.codec_context.name, stream.codec_context.sample_rate
+    if codec not in ("opus", "libopus", "aac"):
+        raise YtFramesError(f"Unsupported original audio codec {codec}")
+    dest = bundle / ("audio.m4a" if codec == "aac" else "audio.opus")
+    run([find_tool("ffmpeg"), "-nostdin", "-v", "error", "-i", str(video),
+         "-map", "0:a:0", "-c:a", "copy", "-map_metadata", "-1", "-map_chapters", "-1", str(dest)],
+        "audio stream copy")
+    size = dest.stat().st_size
+    return dict(available=True, file=dest.name, codec=codec, sample_rate=rate, start=0.0,
+                duration=span, bytes=size, kbps=round(size * 8 / 1000 / span), stream_copy=True)
+
+
 def build_audio(video: Path, bundle: Path, start: float, end: float, cap_bytes: int) -> dict:
     """Store the captured span's sound; second 0 of the file is `start` in the video.
     Returns the manifest entry, {"available": False, "reason": ...} when there is none."""
@@ -2580,7 +2625,9 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
             proxy = build_proxy(Path(raw), bundle / PROXY_NAME, int(opts.proxy_mb * 1048576), len(sampled))
 
     audio = {"available": False, "reason": "turned off with --no-audio"}
-    if not opts.no_audio and opts.audio_mb > 0:
+    if getattr(opts, "original_audio", False):
+        audio = copy_audio(video, bundle, span_end)
+    elif not opts.no_audio and opts.audio_mb > 0:
         audio = build_audio(video, bundle, start, span_end, int(opts.audio_mb * 1048576))
 
     pointer = {"available": False, "reason": "turned off with --no-pointer"}
@@ -2666,7 +2713,7 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
         for fr in frames:
             fr["file"] = None
 
-    print("[6/6] writing manifest and zip parts ...")
+    print("[6/6] writing manifest ..." if getattr(opts, "local_only", False) else "[6/6] writing manifest and zip parts ...")
     order = ["README.txt"]
     if transcript["available"]:
         order += ["transcript.json", "transcript.txt", "captions_by_frame.txt"]
@@ -2767,6 +2814,12 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
     }
     (bundle / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
 
+    if getattr(opts, "local_only", False):
+        manifest["parts"] = []
+        for record in files.values():
+            record.pop("part", None)
+        (bundle / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+        return manifest
     for old in out_dir.glob(f"{vid}_vf*.zip"):
         old.unlink()
     for i, (part_name, names) in enumerate(zip(part_names, parts)):

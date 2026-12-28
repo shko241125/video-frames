@@ -8,7 +8,7 @@ says what each version changed and how it was checked. There is one commit per v
 From the repository root:
 
 ```
-zip -r video-frames-3.7.1.zip .claude-plugin skills -x '*__pycache__*'
+zip -r video-frames-3.8.1.zip .claude-plugin skills -x '*__pycache__*'
 ```
 
 ## Tests
@@ -17,6 +17,8 @@ Run each from an empty working folder, because they write files there.
 
 | Script | Needs |
 |---|---|
+| `tests/local.py` | Mac runtime with its bin directory on PATH. Offline regressions include a 2.2 s silent movie with empty OCR fixtures. |
+| `node dev/tests/verify_review.cjs ANALYSIS_DIR` | Node, trusted output folder. Tests the interactive review page with a simulated DOM. |
 | `tests/sp.py`, `tests/sched.py`, `tests/shots.py` | nothing more than the skill itself |
 | `tests/captions.py` | nothing more than the skill itself; which caption track is taken from a video with several |
 | `tests/score.py KEY transcript.json --diff --loose --names FILE` | an answer key written by hand; counts wrong characters in a transcription |
@@ -31,3 +33,7 @@ Run each from an empty working folder, because they write files there.
 An unfinished prototype that finds where the camera points in each second, so that a board
 filmed by a moving camera can be put together into one picture. It is not part of the skill.
 `track.py` followed one 65 minute lecture; nothing is built from the result yet.
+
+## Audio controls
+
+[Paired analysis](../docs/audio-comparison.md) checks the muted container, frame hashes, OCR and captions before comparing the two runs. Keep controls, reports and raw media outside the repository.

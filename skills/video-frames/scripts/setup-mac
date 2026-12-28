@@ -1,0 +1,38 @@
+#!/bin/sh
+# Bootstrap only a new runtime. Never rewrite AGENTS.md or an existing environment.
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+runtime="${VF_RUNTIME:-$HOME/.local/share/video-frames/3.8.0}"
+if [ "$(uname -s)" != Darwin ]; then
+  echo "The local Vision workflow needs macOS." >&2
+  exit 1
+fi
+if [ -e "$runtime" ] || [ -L "$runtime" ]; then
+  echo "Using existing runtime at $runtime. No installation changes."
+  exec "$here/analyze" --check
+fi
+for app in python3.12 ffmpeg ffprobe node; do
+  command -v "$app" >/dev/null || { echo "Install $app first." >&2; exit 1; }
+done
+umask 077
+mkdir -p "$(dirname "$runtime")"
+mkdir "$runtime"
+python3.12 -m venv "$runtime"
+"$runtime/bin/python" -m pip install -r "$here/../references/requirements-mac.txt"
+for app in ffmpeg ffprobe node; do
+  ln -s "$(command -v "$app")" "$runtime/bin/$app"
+done
+export VIDEO_FRAMES_CACHE="$runtime/models"
+"$runtime/bin/python" -I -B - "$here" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0,sys.argv[1])
+from huggingface_hub import snapshot_download
+import vf_sound
+for name in ('voice','segmentation'):
+    vf_sound.model_file(name)
+for name in ('mobiuslabsgmbh/faster-whisper-large-v3-turbo','Systran/faster-whisper-small'):
+    snapshot_download(name,cache_dir=str(Path.home()/'.cache/huggingface/hub'),
+                      allow_patterns=['config.json','model.bin','tokenizer.json','vocabulary.*','preprocessor_config.json'])
+PY
+exec "$here/analyze" --check
