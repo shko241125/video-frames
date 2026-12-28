@@ -102,6 +102,17 @@ class InputTests(unittest.TestCase):
             self.assertIn('00:00:00,000 --> 00:00:01,000\none two',text)
             self.assertIn('00:00:01,000 --> 00:00:02,000\nthree',text)
 
+    def test_digital_silence(self):
+        import numpy as np
+        from vf_bundle import wordless
+        quiet=np.zeros(12*16000,dtype=np.float32)
+        self.assertEqual(wordless([],quiet),[])
+        self.assertEqual(wordless([],quiet[:4800]),[])
+        sparse=quiet.copy()
+        sparse[5000:5100]=0.1
+        self.assertEqual(wordless([],sparse),[])
+        self.assertTrue(wordless([],np.full_like(quiet,0.1)))
+
     def test_silent_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             f=Path(tmp)

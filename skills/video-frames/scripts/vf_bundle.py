@@ -839,8 +839,16 @@ def wordless(segments: list, samples, longest: float = 5.0) -> list:
     n = len(samples) // 1600
     if not n:
         return []
-    db = 20 * np.log10(np.sqrt((samples[:n * 1600].reshape(n, 1600) ** 2).mean(1)) + 1e-6)
-    loud = np.convolve(db, np.ones(10) / 10, mode="same") > np.percentile(db, 95) - 20
+    energy = (samples[:n * 1600].reshape(n, 1600) ** 2).mean(1)
+    if not energy.any():
+        return []
+    db = 20 * np.log10(np.sqrt(energy) + 1e-6)
+    # The relative threshold can be lower than digital silence on a mostly silent track.
+    # Require nonzero signal somewhere in the same one-second window.
+    width = min(n, 10)
+    window = np.ones(width) / width
+    audible = np.convolve(energy > 0, window, mode="same") > 0
+    loud = audible & (np.convolve(db, window, mode="same") > np.percentile(db, 95) - 20)
     free = np.zeros(n, dtype=bool)
     for a, b in word_gaps(segments, n / 10, longest):
         free[int(a * 10) + 5:max(0, int(b * 10) - 5)] = True
