@@ -69,7 +69,7 @@ sits with the picture it was spoken over.
 |---|---|
 | `schema` | `"video-frames/3"` |
 | `tool` | name and version of the maker |
-| `source` | `kind` (`youtube`, `url`, `file`), `url`, `id`, `title`, `channel`, `duration`, `upload_date`, `language`, `description` (first 5,000 characters), `chapters` `[{"t","title"}]` (from the site, or from "챕터 N:" / "Chapter N" lines of a pasted transcript) |
+| `source` | `kind` (`youtube`, `url`, `file`), `url`, `id`, `title`, `channel`, `duration`, `upload_date`, `language`, `description` (first 5,000 characters), `chapters` `[{"t","title"}]` (from the site, or from "챕터 N:" / "Chapter N" lines of a pasted transcript); `shots` (since 3.7.0, only for a bundle made from screenshots): their times in seconds. Between two of them the picture is unknown, `sampling.board` and `pointer` are off, and every screenshot is a kept frame |
 | `sampling` | `preset`, `fps`, `start`, `end`, `height`, `image_format`, `dedup`, `change_threshold_pct`, `cell_delta`, `fine_delta`, `max_gap`, `grid` `[cols, rows]`, `max_sheets`, `motion_mask` (`{"area_pct","box"}` or `null`), `board` (since 3.4.3; true when frames were chosen by the board rule below), `ink_raised` (since 3.5.0; true when faint writing was made darker on sheets and frames, never in the proxy), and the counts below |
 | `frames[]` | one per kept frame, in time order (below) |
 | `sheets[]` | `n`, `file`, `t_start`, `t_end`, `frames` `[first n, last n]`, `size` `[w, h]`, `transcript` `[first index, last index]` or `null` |

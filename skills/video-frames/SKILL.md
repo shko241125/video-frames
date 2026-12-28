@@ -36,22 +36,105 @@ Pick the first route that applies.
 2. **You have a shell on the user's computer** and it already has Python,
    Pillow, yt-dlp and ffmpeg: run `ytframes.py` there (see below) and read the
    bundle it writes. Do not install software on their machine to make this work;
-   if something is missing, use route 4.
-3. **Your own sandbox.** Run `python3 scripts/ytframes.py "<URL>" -o <new dir>`
-   once. Most sandboxes cannot reach video sites, and video sites often answer
-   cloud machines with a sign-in or bot check. If it fails for either reason,
-   stop there. Do not look for another way around a sign-in or bot check, and
-   never use cookies or an account: go to route 4.
+   if something is missing, use route 4 or 5. In a cloud session, look for a tool that
+   attaches a folder of the user's computer: the video site then sees the user's own
+   connection, not the cloud's, which is the plain answer to a bot check. The user
+   approves the attachment; name the folder and say what will run there.
+3. **Your own sandbox or cloud container.** Install the tools, then run once:
+
+   ```
+   pip install -U "yt-dlp[default]" deno Pillow
+   python3 scripts/ytframes.py "<URL>" -o <new dir>
+   ```
+
+   `deno` from pip is the JavaScript runtime YouTube needs; yt-dlp finds it by
+   itself. If the run fails, read "When a download fails" below before you try
+   anything else, then go to route 4 or 5. Never use cookies or an account.
 4. **Ask the user to make the bundle.** Send them `scripts/ytframes.py` as a file
    and these commands, then wait for the zip:
 
    ```
-   pip install -U yt-dlp Pillow        # ffmpeg must also be installed
+   pip install -U "yt-dlp[default]" deno Pillow   # ffmpeg must also be installed
    python ytframes.py --check          # says what is missing and how to install it
    python ytframes.py "https://www.youtube.com/watch?v=VIDEO_ID"
    ```
 
    The zip lands in `ytframes_out/<video id>/`. They attach every part.
+5. **You have a browser tool in the user's own browser** (Claude in Chrome or the like):
+   make the bundle from the page. See "From the video page" below. Without a shell to
+   build a bundle, read the transcript panel and take the screenshots all the same, and
+   say that this gives captions and chosen moments.
+
+### From the video page
+
+Tell the user first that this plays the video in their browser, may enter their watch
+history, and takes a while. Then:
+
+1. Open the page in a new tab. If a sign-in or a CAPTCHA appears, the user deals with it
+   or you stop; never solve it yourself.
+2. Under the description, "Show transcript" / "스크립트 표시" opens the transcript. Save it
+   as `transcript.txt`, each line after its time.
+3. Choose the moments from the chapters and the transcript: a new topic, "as you see
+   here", "이 식을 보면", and one about every minute between them. 20 to 60 are enough;
+   do not step through the video second by second.
+4. For each moment: pause, move to the time, **read the player's own time** (a jump can
+   fail, and an advertisement can be on screen), wait until the picture is sharp, then save a
+   screenshot named by the time the player shows: `1-23.png` or `1-02-03.png`.
+   Keep the window size and the player where they are, with the site's captions off.
+5. Build it:
+
+   ```
+   python3 scripts/ytframes.py <folder> --subs transcript.txt --url "<URL>" --title "<title>" --crop 1280x720+40+110
+   ```
+
+   `--crop WIDTHxHEIGHT+LEFT+TOP` is the player's place in the screenshot; leave it out
+   when the picture fills it. Look at the first sheet to see that the crop is right.
+
+Such a bundle works with every later step, but it has no sound, and a tile's time range
+only means "until the next screenshot". Its `NOTE` says so; do not claim that nothing
+changed in between.
+
+### When a download fails
+
+Three different refusals look alike. Find out which one it is from the error text,
+because the cure for one does nothing for the others. `ytframes.py` names it:
+`OWN NETWORK`, `SITE REFUSED (403)` or `BOT CHECK`; other tools print the text below.
+
+| Error text | Who refused | What to do |
+|---|---|---|
+| `Tunnel connection failed: 403`, `CONNECT tunnel failed, response 403`, `Unable to connect to proxy` | Your container's own network settings. The request never reached the video site | Do not retry, and do not reinstall or update anything: it cannot help. Ask the user to allow the domains (below) |
+| `HTTP Error 403: Forbidden` with no word about a tunnel or proxy | The video site | Work through the list below, once |
+| `Sign in to confirm you're not a bot`, `HTTP Error 429: Too Many Requests`, or any sign-in | The video site's bot check | Stop. Go to route 2, 4 or 5. Do not look for a way around it: no cookies, accounts, token generators or other proxies |
+
+**The bot check comes and goes.** The site counts requests per address, and cloud machines
+share theirs with many others. The same container can fetch one video and be refused the
+next minute, so one success promises nothing. Ask for one video at a time, never test a
+download "to see whether it works" before the real one, and do not run it again after a refusal.
+
+**Allowing the domains.** Only the user can do this, and a session that is already
+running may not pick it up. In a Claude cloud environment they set Network access to
+Limited, leave "Allow package managers" on, and list one domain per line:
+`*.youtube.com`, `youtu.be`, `*.googlevideo.com`. The `*.` matters: the media comes
+from a different googlevideo.com host each time. For transcription (step 3b) add
+`huggingface.co` and `*.hf.co`. If your tools can read the current documentation of
+your environment, check the steps there first. Then they start a new session. Say
+that allowing the domains may still end in the bot check, and offer route 2, 4
+or 5 for today.
+
+**A 403 from the video site.** In this order, running the tool again after each step
+and stopping as soon as it works:
+
+1. `pip install -U "yt-dlp[default]" deno`, which also brings the challenge scripts.
+   Without Deno 2.3 or newer yt-dlp may be offered only addresses that fail.
+2. `python3 -m yt_dlp --rm-cache-dir`. Media addresses expire, and the next run asks
+   for fresh ones.
+3. `pip install -U --pre "yt-dlp[default]"` for the nightly build, which gets fixes first.
+
+If it still fails, go to route 4 or 5.
+
+Downloading can be against a site's terms (YouTube's allow it only where the service
+or the rights holder does). Mention this once when you set up downloading for a user;
+do not repeat it for each video.
 
 Tell the tool what kind of video it is, because that decides how small a change
 counts and how large the tiles are drawn:

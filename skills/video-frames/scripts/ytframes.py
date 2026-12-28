@@ -14,11 +14,13 @@ only) the yt-dlp Python package. No login or cookies are ever used.
 Usage:
     python ytframes.py "https://www.youtube.com/watch?v=VIDEO_ID"
     python ytframes.py lecture.mp4 --subs lecture.vtt
+    python ytframes.py FOLDER_OF_SCREENSHOTS --subs transcript.txt --url PAGE_URL
     python ytframes.py --check
 """
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as _dt
 import hashlib
 import importlib.util
@@ -33,7 +35,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-__version__ = "3.6.0"
+__version__ = "3.7.0"
 SCHEMA = "video-frames/3"
 
 # Change detection compares two grayscale thumbnails of each frame: a coarse one
@@ -316,18 +318,31 @@ _NETWORK_HINTS = ("unable to connect", "proxy", "timed out", "getaddrinfo", "nam
 
 
 def _friendly_download_error(exc: Exception) -> str:
+    """Say who refused. Three refusals look alike, and the cure for one does nothing for the others."""
     text = re.sub(r";?\s*please report this issue on.*$", "", str(exc), flags=re.S | re.I)
     text = text.replace("ERROR: ", "").strip()
     low = text.lower()
-    if "sign in" in low or "not a bot" in low or "confirm your age" in low:
-        return ("the site asked for a sign-in or a bot check. This tool never logs in, so it stops here. "
-                "Try again later or from another network, or capture a local file instead.")
-    if "private video" in low or "members-only" in low or "unavailable" in low:
-        return "the video is private, members-only or unavailable, so it cannot be read without an account."
     short = text if len(text) <= 300 else text[:297] + "..."
+    if "not a bot" in low or "429" in low and "too many requests" in low:
+        return ("BOT CHECK: the video site wants proof that a person is there. It answers this way to addresses that "
+                "send many requests, and cloud machines share theirs with strangers. Trying again at once makes it "
+                "worse, and updating yt-dlp or Deno does not help. This tool never logs in, so it stops here. "
+                "Run it on your own computer, or make the bundle from a file or from screenshots of the page "
+                "(ytframes.py FOLDER --subs transcript.txt).")
+    if "private video" in low or "members-only" in low or "unavailable" in low and "http error" not in low:
+        return "the video is private, members-only or unavailable, so it cannot be read without an account."
+    if "sign in" in low or "confirm your age" in low:
+        return "the video needs a signed-in account (age limit or the like). This tool never logs in, so it stops here."
+    if ("tunnel" in low or "proxy" in low) and "403" in low:
+        return ("OWN NETWORK: this machine's own network settings do not allow the video site; the request never got "
+                "there. Allow the site's domains, or run this elsewhere. Reinstalling or updating does not help. "
+                f"Details: {short}")
     if any(hint in low for hint in _NETWORK_HINTS):
         return ("this machine could not connect to the video site (network, firewall or proxy). "
                 f"Details: {short}")
+    if "403" in low and "forbidden" in low:
+        return ("SITE REFUSED (403): bring the downloader up to date, then try once more: "
+                f"pip install -U \"yt-dlp[default]\" deno. Details: {short}")
     return short or exc.__class__.__name__
 
 
@@ -337,7 +352,7 @@ def fetch(url: str, workdir: Path, height: int, prefs: list, max_duration: float
     try:
         import yt_dlp  # noqa: WPS433 - optional dependency, only needed for URLs
     except ImportError:
-        raise YtFramesError("the yt-dlp package is needed for URLs: pip install -U yt-dlp") from None
+        raise YtFramesError("the yt-dlp package is needed for URLs: pip install -U \"yt-dlp[default]\" deno") from None
 
     opts = build_ydl_opts(workdir, height, want_audio)
     try:
@@ -355,9 +370,12 @@ def fetch(url: str, workdir: Path, height: int, prefs: list, max_duration: float
             f"the video is {fmt_ts(duration)} long, over the {fmt_ts(max_duration)} limit. "
             "Capture a part with --start/--end, or raise --max-duration.")
 
+    # What was read above is used again for the download and the captions: reading the page once per
+    # video, not three times, is easier on the site, which answers many requests with a bot check.
+    page = yt_dlp.YoutubeDL.sanitize_info(info, True)
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
-            done = ydl.extract_info(url, download=True)
+            done = ydl.process_ie_result(copy.deepcopy(page), download=True)
     except Exception as exc:
         raise YtFramesError("download failed: " + _friendly_download_error(exc)) from None
     video = None
@@ -380,7 +398,7 @@ def fetch(url: str, workdir: Path, height: int, prefs: list, max_duration: float
                     "outtmpl": str(workdir / "subs.%(ext)s")}
         try:
             with yt_dlp.YoutubeDL(sub_opts) as ydl:
-                ydl.extract_info(url, download=True)
+                ydl.process_ie_result(copy.deepcopy(page), download=True)
             found = sorted(workdir.glob("subs.*"))
             if found:
                 subs, sub_info = found[0], {"lang": lang, "kind": kind}
@@ -404,6 +422,94 @@ def fetch(url: str, workdir: Path, height: int, prefs: list, max_duration: float
         "chapters": chapters,
     }
     return video, meta, subs, sub_info
+
+
+# --------------------------------------------------------------------------- screenshots
+
+_SHOT_TIME = re.compile(r"(?:(\d{1,2})[-_.h])?(\d{1,4})[-_.m](\d{2})s?|(\d{1,5})s?")
+
+
+def shot_time(stem: str) -> float:
+    """The time in the video that a screenshot's name gives: 83, 1-23, 1m23s, 1-02-03 or 1h02m03s."""
+    m = _SHOT_TIME.fullmatch(stem.strip().lower())
+    if not m or (m.group(3) and int(m.group(3)) > 59) or (m.group(1) and int(m.group(2)) > 59):
+        raise YtFramesError(f"cannot read a time from the screenshot name {stem!r}; name each picture by its time in "
+                            "the video, such as 83.png, 1-23.png or 1-02-03.png")
+    if m.group(4):
+        return float(m.group(4))
+    return float(int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3)))
+
+
+def parse_crop(text: str):
+    m = re.fullmatch(r"(\d+)[xX](\d+)\+(\d+)\+(\d+)", text.strip())
+    if not m or int(m.group(1)) < 16 or int(m.group(2)) < 16:
+        raise argparse.ArgumentTypeError("give the player's place in the screenshot as WIDTHxHEIGHT+LEFT+TOP, "
+                                         "e.g. 1280x720+40+110")
+    w, h, x, y = map(int, m.groups())
+    return x, y, x + w, y + h
+
+
+def screenshots(folder: Path, work: Path, crop, end) -> tuple:
+    """A folder of screenshots as a video that shows each one until the next. Returns (video, times, end)."""
+    from PIL import Image
+    shots = {}
+    for path in sorted(folder.iterdir()):
+        if path.is_file() and not path.name.startswith(".") and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+            t = shot_time(path.stem)
+            if t in shots:
+                raise YtFramesError(f"two screenshots have the same time: {shots[t].name} and {path.name}")
+            shots[t] = path
+    if not shots:
+        raise YtFramesError(f"no screenshots (png, jpg or webp) in {folder}")
+    times, size, lines = sorted(shots), None, []
+    if times[-1] > 12 * 3600:
+        raise YtFramesError(f"the screenshot {shots[times[-1]].name} would be more than 12 hours into the video")
+    stop = max(times[-1] + 1, end or 0)
+    for n, t in enumerate(times):
+        try:
+            with Image.open(shots[t]) as im:
+                if crop and (crop[2] > im.width or crop[3] > im.height):
+                    raise YtFramesError(f"--crop reaches past the edge of {shots[t].name} ({im.width}x{im.height})")
+                im = (im.crop(crop) if crop else im).convert("RGB")
+        except (OSError, Image.DecompressionBombError) as exc:
+            raise YtFramesError(f"cannot read the screenshot {shots[t].name}: {exc}") from None
+        size = size or (max(16, im.width // 2 * 2), max(16, im.height // 2 * 2))
+        if im.size != size:                     # one that differs is fitted in, not stretched
+            k = min(size[0] / im.width, size[1] / im.height)
+            small = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+            im = Image.new("RGB", size)
+            im.paste(small, ((size[0] - small.width) // 2, (size[1] - small.height) // 2))
+        im.save(work / f"shot_{n:05d}.png", compress_level=1)
+        left = (times[n + 1] if n + 1 < len(times) else stop) - (t if n else 0)
+        while left > 0:                         # in short pieces: ffmpeg fills a long one in memory
+            lines.append(f"file 'shot_{n:05d}.png'\nduration {min(left, 10):g}\n")
+            left -= 10
+    (work / "shots.txt").write_text("".join(lines) + f"file 'shot_{len(times) - 1:05d}.png'\n", encoding="utf-8")
+    video = work / "shots.mkv"
+    make = [find_tool("ffmpeg"), "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-f", "concat", "-i",
+            str(work / "shots.txt"), "-vf", "format=yuv444p,fps=2", "-t", f"{stop:g}"]
+    try:                                        # a frame that repeats the one before costs almost nothing
+        run(make + ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv444p", str(video)],
+            "ffmpeg (screenshots)")
+    except YtFramesError:                       # an ffmpeg without that encoder
+        run(make + ["-c:v", "mpeg4", "-q:v", "1", "-pix_fmt", "yuv420p", str(video)], "ffmpeg (screenshots)")
+    return video, times, stop
+
+
+def screenshot_frames(shots: list, times: list, sigs: list) -> tuple:
+    """Keep the first second of each screenshot, in the form select_frames gives."""
+    ticks = sorted({min(range(len(times)), key=lambda i: abs(times[i] - max(t, times[0])))
+                    for t in shots if t <= times[-1]})
+    kept = [{"i": i, "score": round(change_score(sigs[i - 1], sigs[i]), 2) if i else None,
+             "reason": "change" if i else "first", "from": None, "skipped": 0} for i in ticks]
+    return kept, {"sampled": len(times), "kept": len(kept), "dropped_similar": len(times) - len(kept), "dropped_blank": 0,
+                  "dropped_transition": 0, "dropped_budget": 0, "blank_ticks": []}
+
+
+def page_id(url: str):
+    """(kind, id) of a video page. The id is only needed for links to a moment."""
+    m = re.search(r"(?:youtu\.be/|youtube\.com/(?:watch\?(?:[^#]*&)?v=|shorts/|live/|embed/))([A-Za-z0-9_-]{6,20})", url or "")
+    return ("youtube", m.group(1)) if m else ("url" if url else "file", None)
 
 
 # --------------------------------------------------------------------------- transcript
@@ -2404,7 +2510,10 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
                 apply_motion_mask(sigs, mask)
         per_sheet = opts.cols * opts.rows
         budget = opts.max_sheets * per_sheet if opts.max_sheets else 0
-        kept, stats = select_frames(times, sigs, opts.threshold, opts.max_gap, budget, dedup=not opts.no_dedup)
+        if meta.get("shots"):                   # each was chosen by someone: keep them all, once
+            kept, stats = screenshot_frames(meta["shots"], times, sigs)
+        else:
+            kept, stats = select_frames(times, sigs, opts.threshold, opts.max_gap, budget, dedup=not opts.no_dedup)
         found = stats["dropped_budget"] + sum(1 for item in kept if item["reason"] != "interval")
         on_board = faint = False
         boards = {"pages": [], "left_out": 0}
@@ -2590,6 +2699,10 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
                         else "those on screen for the shortest time") + " went first. A frame whose skipped_changes is "
                      "not zero was followed by changes that are not on the sheets"
                      + (" (the proxy video still has them)." if proxy["available"] else "."))
+    if meta.get("shots"):
+        notes.append(f"Made from {len(meta['shots'])} screenshots, not from the video itself. Each picture is shown until the "
+                     "next one, so a time range on a tile, or a still from the proxy video, says nothing about what the "
+                     "screen showed between two screenshots. Their times are in source.shots. There is no sound.")
     if cut_at:
         notes.append(f"The picture ends at {fmt_ts(cut_at)} although the file says it lasts until {fmt_ts(span_end)}. "
                      "The file is probably incomplete: nothing after that point is in this bundle.")
@@ -2683,11 +2796,15 @@ def check_environment() -> int:
         encoders = [c for c in ("libx264", "mpeg4") if re.search(rf"\s{c}\s", listing)]
         print("  proxy video encoder: " + (encoders[0] if encoders else "none found (bundles will have no proxy video)"))
     if importlib.util.find_spec("yt_dlp") is None:
-        print("  yt-dlp     missing / 없음   -> pip install -U yt-dlp   (needed for URLs only; local files work without it)")
+        print("  yt-dlp     missing / 없음   -> pip install -U \"yt-dlp[default]\" deno   (needed for URLs only; local files work without it)")
     else:
         import yt_dlp
         print(f"  yt-dlp     {getattr(getattr(yt_dlp, 'version', None), '__version__', 'installed')}  "
-              "(sites change often: pip install -U yt-dlp if a download fails)")
+              "(sites change often: pip install -U \"yt-dlp[default]\" deno if a download fails)")
+        if not shutil.which("deno") and importlib.util.find_spec("deno") is None:
+            print("  Deno       missing / 없음   -> pip install -U deno   (YouTube needs it; other sites work without it)")
+        else:
+            print("  Deno       found")
     if importlib.util.find_spec("PIL") is not None:
         set_font(None)
         font_path = _font_state["path"]
@@ -2704,7 +2821,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ytframes",
         description="Turn a YouTube URL or a local video into timestamped snapshot sheets for a vision model.")
-    p.add_argument("source", nargs="?", default=None, help="video URL, or path to a local video file")
+    p.add_argument("source", nargs="?", default=None, help="video URL, path to a local video file, or a folder of "
+                   "screenshots named by their time in the video (83.png, 1-23.png, 1-02-03.png)")
     p.add_argument("--check", action="store_true", help="check that the needed tools are installed, then exit")
     p.add_argument("-o", "--out", default=None, help="output folder (default: ./ytframes_out/<video id>)")
     p.add_argument("--preset", choices=sorted(PRESETS), default="general",
@@ -2747,6 +2865,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--langs", default="ko,en", help="caption languages to prefer after the video's own (default ko,en)")
     p.add_argument("--subs", default=None,
                    help="caption or transcript file to use: .vtt, .srt, .json3, or text with a time at the start of each line")
+    p.add_argument("--url", default=None, help="with screenshots: the address of the video page, for links to a moment")
+    p.add_argument("--title", default=None, help="with screenshots: the title of the video")
+    p.add_argument("--crop", type=parse_crop, default=None, metavar="WxH+X+Y",
+                   help="with screenshots: the part of each picture that is the video, e.g. 1280x720+40+110")
     p.add_argument("--no-subs", action="store_true", help="do not fetch captions")
     p.add_argument("--caption-lines", type=int, default=3,
                    help="lines of caption text drawn under each tile; 0 to draw none (default 3)")
@@ -2786,6 +2908,10 @@ def validate(opts) -> None:
         raise YtFramesError("--quality must be between 30 and 95")
     if opts.end is not None and opts.end <= opts.start:
         raise YtFramesError("--end must be later than --start")
+    if (opts.url or opts.title or opts.crop) and not Path((opts.source or "").strip()).expanduser().is_dir():
+        raise YtFramesError("--url, --title and --crop go with a folder of screenshots")
+    if opts.url and not is_url(opts.url):
+        raise YtFramesError("--url must be the http(s) address of the video page")
 
 
 def main(argv=None) -> int:
@@ -2817,6 +2943,19 @@ def main(argv=None) -> int:
                         "channel": None, "duration": probe(local)["duration"], "upload_date": None,
                         "language": None, "description": "", "description_truncated": False, "chapters": []}
                 subs, sub_info = (Path(opts.subs), {"kind": "file", "lang": None}) if opts.subs else (None, None)
+            elif local.is_dir():
+                print("[1/6] reading screenshots ...")
+                video, shots, stop = screenshots(local, work, opts.crop, opts.end)
+                opts.end = opts.end or stop
+                kind, vid = page_id(opts.url)
+                opts.start = max(opts.start, shots[0])      # nothing is known before the first one
+                opts.no_audio = opts.no_pointer = opts.no_board = opts.no_motion_mask = True    # these need every second
+                opts.fps = 1.0
+                meta = {"kind": kind, "url": opts.url, "id": vid or safe_id(local.resolve().name),
+                        "title": opts.title or local.resolve().name, "channel": None, "duration": None,
+                        "upload_date": None, "language": None, "description": "", "description_truncated": False,
+                        "chapters": [], "shots": shots}
+                subs, sub_info = (Path(opts.subs), {"kind": "file", "lang": None}) if opts.subs else (None, None)
             elif is_url(source):
                 partial = opts.start > 0 or opts.end is not None
                 print("[1/6] downloading picture, sound and captions (no login is used) ...")
@@ -2827,7 +2966,7 @@ def main(argv=None) -> int:
                 if opts.subs:
                     subs, sub_info = Path(opts.subs), {"kind": "file", "lang": None}
             else:
-                raise YtFramesError(f"{source!r} is neither an existing file nor an http(s) URL")
+                raise YtFramesError(f"{source!r} is neither an existing file or folder nor an http(s) URL")
             if opts.no_subs:
                 subs, sub_info = None, None
             if subs is not None and not Path(subs).is_file():
