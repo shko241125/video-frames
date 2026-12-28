@@ -1,0 +1,29 @@
+# Development files
+
+The plugin is the repository root (`.claude-plugin/` and `skills/`). `docs/버전별_정리.md`
+says what each version changed and how it was checked. There is one commit per version.
+
+## Build the file to upload
+
+From the repository root:
+
+```
+zip -r video-frames-3.7.0.zip .claude-plugin skills -x '*__pycache__*'
+```
+
+## Tests
+
+Run each from an empty working folder, because they write files there.
+
+| Script | Needs |
+|---|---|
+| `tests/sp.py`, `tests/sched.py`, `tests/shots.py` | nothing more than the skill itself |
+| `tests/focus.py` | numpy |
+| `tests/syn3.py SEED white\|green\|faint` | a folder named `o2` in the working folder; draws a board with a known answer |
+| `tests/unit.py`, `sync.py`, `neg.py`, `ankitest.py`, `audit.py`, `cp.py`, `cmpb.py` | bundles and recordings made from real lectures. They are not in this repository, because they belong to their owners, so these scripts are kept for reference |
+
+## stitching/
+
+An unfinished prototype that finds where the camera points in each second, so that a board
+filmed by a moving camera can be put together into one picture. It is not part of the skill.
+`track.py` followed one 65 minute lecture; nothing is built from the result yet.
