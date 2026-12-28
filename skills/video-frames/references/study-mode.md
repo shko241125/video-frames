@@ -15,6 +15,9 @@ If they only want cards and no session, do "Prepare" and then "Cards".
    them: usually 3 to 7, each at most about 10 minutes. Skip greetings,
    sponsors and small talk. **Short on time**: 2 or 3 segments with the core
    only, two questions each, and no question before watching.
+   When the speaker shows things on screen, run `vf_focus.py point` and view the sheet,
+   so that no question or answer rests on a "this" you did not resolve. Lines
+   that `vf_focus.py emphasis` lists under SAYS IT MATTERS are good candidates for a question.
 3. Write the questions to a JSON file outside the bundle folder and store them:
 
    ```

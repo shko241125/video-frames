@@ -1,6 +1,6 @@
 ---
 name: video-frames
-description: Understand a video from once-a-second snapshots plus what was said - its captions, or a transcription of its sound made with the on-screen terms as hints. Use when the user gives a YouTube or video URL, or attaches a *_vf.zip bundle, and wants it summarized, explained, searched, quizzed on, studied step by step or turned into notes, Anki cards or an infographic. Korean cues - 유튜브 영상 요약, 영상 분석, 영상 내용 설명, 스냅샷, 프레임 추출, 영상으로 인포그래픽, 음성 받아쓰기, 자막 없는 영상, 영상으로 공부, 학습 모드, 퀴즈, 복습 카드, Anki.
+description: Understand a video from once-a-second snapshots plus what was said - its captions, or a transcription of its sound made with the on-screen terms as hints. Use when the user gives a YouTube or video URL, or attaches a *_vf.zip bundle, and wants it summarized, explained, searched, quizzed on, studied step by step or turned into notes, Anki cards or an infographic, or asks what the speaker points at or stresses. Korean cues - 유튜브 영상 요약, 영상 분석, 영상 내용 설명, 스냅샷, 프레임 추출, 영상으로 인포그래픽, 음성 받아쓰기, 자막 없는 영상, 영상으로 공부, 학습 모드, 퀴즈, 복습 카드, Anki, 어디를 가리키는지, 강조한 부분.
 ---
 
 # Video frames
@@ -15,12 +15,14 @@ Reading the sheets and captions together lets you follow a video closely
 enough to explain it, answer "what was on screen at 3:08?", and build faithful
 notes.
 
-Three scripts do the mechanical work:
+Four scripts do the mechanical work:
 
 - `scripts/ytframes.py` makes a bundle from a URL or a local video file. It has
   to run where the video site is reachable, which is usually the user's own
   machine.
 - `scripts/vf_bundle.py` opens a bundle safely and answers questions about it.
+- `scripts/vf_focus.py` shows what the speaker points at and which lines they
+  stress (step 4).
 - `scripts/vf_study.py` keeps a learner's questions and answers, and makes Anki
   cards with the frame and the sound of each moment (step 5).
 
@@ -103,7 +105,9 @@ track only limits `transcribe`.
    tile on a sheet shows the same words cut to a few lines).
 3. View every sheet image in order. A sheet costs roughly 2,000 to 2,600 image
    tokens, so twenty sheets fit comfortably; read them all before you claim to
-   know the video. For each tile, connect what is shown to what is said.
+   know the video. For each tile, connect what is shown to what is said. When the
+   user asks about one part only, the sheets that cover it are enough; `words <dir>
+   START END --lines` prints what was said there.
 4. For a long video (more than about eight sheets), keep a running notes file
    as you go: `m:ss | what is on screen | what is being said | why it matters`.
    Notes survive when the images have scrolled out of your working memory.
@@ -176,7 +180,8 @@ A transcription can turn a sentence round without marking it (a real example:
 "they shouldn't work fine" for "they should work fine"). Before you rest a claim on a
 negation, a number or a comparison, compare it with the slide and, when the
 video had captions of its own, with the same moment in `transcript.txt`; if they
-disagree, transcribe that span again without `--terms`, or say it is uncertain.
+disagree, transcribe that span again without `--terms`, or say it is uncertain. The
+screen decides, not the second run: that can be the worse one.
 
 A hint makes a term likelier to be heard, including where something similar was
 said. Hint terms that decide a point deserve a check against the picture and
@@ -185,7 +190,8 @@ the sentence. `(?)` marks low confidence; a wrong word can also come without it.
 Keep three limits in mind, because they decide what you may assert:
 
 - **You read words, you do not hear.** Tone, music, emphasis and who is speaking
-  are not in any transcript. Do not describe them.
+  are not in any transcript. Do not describe them, except what `vf_focus.py
+  emphasis` measured, in its terms ("louder than the minute around it").
 - **Sampling.** Something on screen for less than a second is absent. A change
   smaller than the threshold, or as small as a mouse pointer (one or two digits
   changing in place, for example), is not on the sheets, though `strip` and
@@ -225,13 +231,66 @@ Which one to reach for:
   `(+N changes not shown)`**: use `strip` for the span or `still` for one
   second. These come from the proxy, which is lower quality (360p or 240p):
   good for seeing what happened, not for reading fine print.
-- **What "this" or "here" points at**: `words` for the exact moment the word was
-  spoken, then `still` at that time or `crop` on the frame. Word times exist
-  after `transcribe` and with most automatic captions.
+- **What "this" or "here" points at**: `vf_focus.py point`, below.
+- **Where the speaker says that something matters, or how a line was said**:
+  `vf_focus.py emphasis`, below.
 - **No proxy in the bundle** (the plan says why): only kept frames can be
   shown. The earlier kept frame is then your best evidence for a moment
   between two frames; say which sample you are describing, and offer a rerun
   of that span with `--start/--end` if the user needs more.
+
+### "This part here": what the speaker points at
+
+```
+python3 -I scripts/vf_focus.py point <dir> [2:30 4:00]
+```
+
+lists the moments where the speaker says "this", "here", "여기", "이 부분" and the like,
+and draws each as the screen of that second: the part around the mouse pointer or pen,
+with a ring on it, or the whole picture when no pointer was followed (then look for a
+hand, or a mark that has just appeared). It needs word times: after `transcribe`, and
+with most automatic captions.
+
+Run it before you write notes on a video where someone explains a diagram, formula,
+table, code or program, and view the sheets. Without it "this term is zero" is a
+sentence without a subject. It draws the nine likeliest moments; for a denser span raise
+`--max` (nine to a sheet) or narrow the span. `-o` says where the sheet goes.
+
+- **Check the ring against the picture.** The place is measured, not certain: in a test
+  screencast about one ring in five was off. The picture is that very second, so when you
+  see the cursor outside the ring, trust the cursor.
+- **The place is not the meaning.** People point just before the word and move on while
+  still speaking, often to the button they press next. Read the sentence, then see what
+  near the ring or along its line fits. When it decides something you will write
+  and is not plain, run `strip` from 2 s before to 2 s after.
+- Write what it refers to, in brackets, when picture and sentence agree: "this [the
+  *Body* heading] is not needed". When they do not, say that it is unclear.
+- Many hits point at nothing on screen ("this summer", "this is because"). Skip them.
+  Most uses of "that" are left out, so a missing word can still be a pointing one.
+- "not in this bundle" means it was made before version 3.3. The sheet then shows whole
+  pictures and `strip` is your best evidence; a new bundle has the pointer.
+
+### What the speaker stresses
+
+```
+python3 -I scripts/vf_focus.py emphasis <dir> [2:30 9:00]
+```
+
+prints two lists and draws both on a map you can send to the user:
+
+- **SAYS IT MATTERS**: lines with a phrase like "the key point", "in other words",
+  "핵심" or "시험에". On five English talks 7 of 11 such lines were key lines, against
+  about one line in four overall; the list was trimmed on those talks, so expect less.
+  Good places to look twice; read them, because "not important" matches as well.
+- **STANDS OUT BY VOICE**: louder or higher than the minute around. In the same test
+  this found key lines **no better than chance** on talks it had not been adjusted to.
+  Use it only to say how something was said, never as a sign of importance.
+
+Decide what matters from the content. When the user asks what the speaker stressed, give
+the first list, with the words that show it, after reading each line in its place; say so
+when there is only one, or none. Keep your own choice of key points apart from it. If you
+pass the map on, say what it measures.
+Korean phrases are listed but were not tested on a real lecture.
 
 When the user wants a summary, notes or an infographic, follow the video's own
 order and chapters, carry over its real examples and numbers, and mark anything

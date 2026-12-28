@@ -64,7 +64,7 @@ sits with the picture it was spoken over.
 
 | Field | Meaning |
 |---|---|
-| `schema` | `"video-frames/2"` |
+| `schema` | `"video-frames/3"` |
 | `tool` | name and version of the maker |
 | `source` | `kind` (`youtube`, `url`, `file`), `url`, `id`, `title`, `channel`, `duration`, `upload_date`, `language`, `description` (first 5,000 characters), `chapters` `[{"t","title"}]` (from the site, or from "챕터 N:" / "Chapter N" lines of a pasted transcript) |
 | `sampling` | `preset`, `fps`, `start`, `end`, `height`, `image_format`, `dedup`, `change_threshold_pct`, `cell_delta`, `fine_delta`, `max_gap`, `grid` `[cols, rows]`, `max_sheets`, `motion_mask` (`{"area_pct","box"}` or `null`), and the counts below |
@@ -73,6 +73,7 @@ sits with the picture it was spoken over.
 | `transcript` | `available`; with captions also `segments`, `kind` (`manual`, `auto`, `file`), `lang`, `drawn_on_sheets`, `word_times`, and `not_drawn_reason` when the font could not draw them |
 | `proxy` | `available`; when true `file`, `ticks`, `codec`, `height`, `bytes`; when false `reason` |
 | `audio` | `available`; when true `file`, `codec`, `kbps`, `sample_rate`, `start`, `duration`, `bytes`; when false `reason` |
+| `pointer` | since 3.3. `available`; when true `fps`, `moves`, `rule`; when false `reason` (below) |
 | `files` | every file except the manifest: `bytes`, `sha256`, `part` |
 | `parts` | zip part names in order |
 | `notes` | plain sentences about anything left out or ignored |
@@ -174,6 +175,23 @@ in which case `proxy.available` is false and a note says so.
 Before the reader hands `proxy.mp4` to ffmpeg it checks the SHA-256 against the
 manifest at `open`, confirms the file starts with an MP4 `ftyp` box, forces the
 MP4 demuxer and restricts ffmpeg to local files.
+
+## Pointer
+
+`pointer.moves` is one string, `t,x,y;t,x,y;...`: seconds in the video and the place as
+fractions of the picture, one entry per move, looked at 5 times a second at up to 960
+pixels width. Between two entries the pointer rested. It is found as the one small thing
+that leaves one spot and appears at another over a resting picture, so it can also be a
+pen tip or text being typed, never a hand. `sampling.motion_mask` is left out,
+and so are minutes in which the whole picture keeps changing (filmed footage).
+
+Measured against the real cursor of a ten-minute screencast: within 2% of the picture's
+width 84% of the time, within 5% 89%; it errs mostly just after a page change. Changes
+within 2% of the picture's edge (scroll and status bars) are ignored. The same
+method on the proxy reached 39%, which is why the maker does it and not the reader.
+
+`vf_focus.py` writes `point_*.jpg` and `emphasis.png` next to the bundle's files unless
+`-o` says otherwise.
 
 ## Sound
 

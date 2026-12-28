@@ -33,7 +33,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 SCHEMA = "video-frames/3"
 
 # Change detection compares two grayscale thumbnails of each frame: a coarse one
@@ -78,6 +78,15 @@ AUDIO_TRIES = [("libopus", "audio.opus", 24), ("libopus", "audio.opus", 16), ("l
 
 # Contact-sheet geometry. 1568 px is the long edge a vision model reads without
 # further downscaling, so sheets never exceed it.
+POINTER_FPS = 5          # looks per second when following the pointer
+POINTER_W = 960          # width it is followed at; a mouse pointer is about 10 pixels wide there
+POINTER_DELTA = 28       # a pixel counts as changed when it moves by more than this
+POINTER_CELL = 8         # changed pixels are grouped on a grid of this many pixels
+POINTER_SPOT = (0.07, 0.09)   # largest change, as shares of width and height, that can be a pointer or a pen tip
+POINTER_EDGE = 0.02      # scroll bars, status bars and clocks live this close to the edge
+POINTER_FILMED = 0.25    # a minute with more such steps than this is filmed footage
+POINTER_BUSY = 0.03      # when more of the grid than this changes, the picture itself changed
+
 MAX_SHEET_EDGE = 1568
 PAD = 8
 CAP_H = 26
@@ -867,6 +876,171 @@ def select_frames(times: list, sigs: list, threshold: float, max_gap: float, bud
     return kept, stats
 
 
+# --------------------------------------------------------------------------- pointer
+
+def _spots(before, after, mask):
+    """Places where two gray pictures differ, as [x0, y0, x1, y1] pixel boxes; None when so
+    much differs that the picture itself changed."""
+    from PIL import Image, ImageChops
+    diff = ImageChops.difference(before, after).point(lambda v: 255 if v > POINTER_DELTA else 0)
+    if mask is not None:
+        diff = ImageChops.multiply(diff, mask)
+    if diff.getbbox() is None:
+        return []
+    w, h = diff.size
+    cw, ch = -(-w // POINTER_CELL), -(-h // POINTER_CELL)
+    padded = Image.new("L", (cw * POINTER_CELL, ch * POINTER_CELL))
+    padded.paste(diff, (0, 0))
+    todo = {k for k, v in enumerate(padded.resize((cw, ch), Image.BOX).tobytes()) if v > 7}   # 2 pixels of 64
+    if len(todo) > POINTER_BUSY * cw * ch:
+        return None
+    boxes = []
+    while todo:
+        stack = [todo.pop()]
+        part = set(stack)
+        while stack:
+            x, y = stack[-1] % cw, stack.pop() // cw
+            for ny in range(max(0, y - 1), min(ch, y + 2)):
+                for nx in range(max(0, x - 1), min(cw, x + 2)):
+                    k = ny * cw + nx
+                    if k in todo:
+                        todo.discard(k)
+                        part.add(k)
+                        stack.append(k)
+        xs, ys = [k % cw for k in part], [k // cw for k in part]
+        area = (min(xs) * POINTER_CELL, min(ys) * POINTER_CELL, (max(xs) + 1) * POINTER_CELL, (max(ys) + 1) * POINTER_CELL)
+        box = diff.crop(tuple(int(v) for v in (area[0], area[1], min(w, area[2]), min(h, area[3])))).getbbox()
+        if box:
+            boxes.append((area[0] + box[0], area[1] + box[1], area[0] + box[2], area[1] + box[3]))
+    return boxes
+
+
+def _detail(image, box) -> float:
+    """How much there is to see in a box: the spread of its gray values."""
+    from PIL import ImageStat
+    return ImageStat.Stat(image.crop(box)).stddev[0]
+
+
+def follow_pointer(pictures, mask=None) -> list:
+    """Follow the one small thing that moves: a mouse pointer, a pen tip, a text cursor.
+
+    pictures yields (time, gray image). A pointer that moves leaves two small spots, where
+    it was and where it is now; the picture lost detail at one and gained it at the other.
+    So once a pointer has been seen to move like that, a small change elsewhere while the
+    pointer's own place stays the same (a loading icon, a clock) is something else.
+    Returns [[t, x, y], ...] with x, y as fractions of the picture: one entry per move, so
+    between two entries the pointer rested. Times when the whole picture changes add nothing.
+    """
+    track, before, at, moves = [], None, None, 0
+    for t, image in pictures:
+        if before is None or before.size != image.size:
+            before = image
+            continue
+        w, h = image.size
+        spots = _spots(before, image, mask)
+        old, before = before, image
+        if spots is None:
+            continue
+        small = [b for b in spots if b[2] - b[0] <= POINTER_SPOT[0] * w and b[3] - b[1] <= POINTER_SPOT[1] * h]
+        small = [b for b in small if POINTER_EDGE * w <= (b[0] + b[2]) / 2 <= (1 - POINTER_EDGE) * w
+                 and POINTER_EDGE * h <= (b[1] + b[3]) / 2 <= (1 - POINTER_EDGE) * h]
+        if not small or len(spots) > 6:
+            continue
+        gain = {b: _detail(image, b) - _detail(old, b) for b in small}
+        away = {b: max(b[0] - at[0], at[0] - b[2], b[1] - at[1], at[1] - b[3], 0) if at else w for b in small}
+        left = min(small, key=away.get)
+        rest = [b for b in small if b != left]
+        if away[left] <= 0.015 * w:                      # something changed where the pointer was
+            come = max(rest, key=gain.get) if rest else None
+            if come is not None and gain[come] > 2:
+                spot, moves = come, moves + 1
+            elif gain[left] < -4 and left[2] - left[0] < 0.03 * w:
+                continue                                 # it vanished; nothing arrived
+            else:
+                spot = left                              # a move too short to leave two spots
+        else:
+            lost = min(small, key=gain.get)
+            come = max(small, key=gain.get)
+            if come == lost or gain[lost] > -4 or gain[come] < 4:
+                if moves >= 3 or gain[come] < 4:
+                    continue
+            else:
+                moves += 1
+            spot = come
+        at = ((spot[0] + spot[2]) / 2, (spot[1] + spot[3]) / 2)
+        track.append([round(t, 2), round(at[0] / w, 3), round(at[1] / h, 3)])
+    return drop_blips(track)
+
+
+def drop_blips(track: list) -> list:
+    """Remove jumps that come straight back within a second: something else blinked."""
+    out, k = [], 0
+    while k < len(track):
+        if out:
+            home = out[-1]
+            if max(abs(track[k][1] - home[1]), abs(track[k][2] - home[2])) > 0.1:
+                back = next((j for j in range(k + 1, min(k + 5, len(track))) if track[j][0] - track[k][0] <= 1.0
+                             and max(abs(track[j][1] - home[1]), abs(track[j][2] - home[2])) < 0.03), None)
+                if back is not None:
+                    k = back
+                    continue
+        out.append(track[k])
+        k += 1
+    return out
+
+
+def track_pointer(pictures, mask=None) -> dict:
+    """The pointer's manifest entry. In filmed footage everything moves a little, so minutes
+    in which the whole picture keeps changing are left out: no pointer can be told there."""
+    looks, busy, last = {}, {}, [None]
+
+    def counted():
+        for t, image in pictures:
+            minute = int(t // 60)
+            looks[minute] = looks.get(minute, 0) + 1
+            if last[0] is not None and last[0].size == image.size and _spots(last[0], image, mask) is None:
+                busy[minute] = busy.get(minute, 0) + 1
+            last[0] = image
+            yield t, image
+
+    moves = [m for m in follow_pointer(counted(), mask)
+             if busy.get(int(m[0] // 60), 0) <= POINTER_FILMED * looks[int(m[0] // 60)]]
+    if len(moves) < 5:
+        return {"available": False, "reason": "nothing small was seen moving over a resting picture"}
+    return {"available": True, "fps": POINTER_FPS, "moves": ";".join(f"{t:g},{x:g},{y:g}" for t, x, y in moves),
+            "rule": "t,x,y per move, x and y as fractions of the picture; between two moves it rested. "
+                    "It can be a mouse pointer, a pen tip or text being typed"}
+
+
+def pointer_size(info: dict) -> tuple:
+    w = max(2, min(POINTER_W, info["width"]) // 2 * 2)
+    return w, max(2, round(info["height"] * w / info["width"]) // 2 * 2)
+
+
+def pointer_pictures(video: Path, start: float, end: float, info: dict):
+    """The span as (time, gray image), POINTER_FPS a second, straight from ffmpeg."""
+    from PIL import Image
+    w, h = pointer_size(info)
+    cmd = [find_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error"]
+    if start > 0:
+        cmd += ["-ss", f"{start:.3f}"]
+    cmd += ["-to", f"{end:.3f}", "-i", str(video), "-an", "-sn", "-vf",
+            f"fps={POINTER_FPS}:round=up:start_time=0,scale={w}:{h}:flags=area,format=gray", "-f", "rawvideo", "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        k = 0
+        while True:
+            data = proc.stdout.read(w * h)
+            if len(data) < w * h:
+                break
+            yield start + k / POINTER_FPS, Image.frombytes("L", (w, h), data)
+            k += 1
+    finally:
+        proc.kill()
+        proc.stdout.close()
+        proc.wait()
+
+
 # --------------------------------------------------------------------------- sheets
 
 # Fonts that can draw Korean, Japanese and Chinese captions, by platform. The
@@ -1280,7 +1454,7 @@ def _chapter_index(chapters: list, t: float):
 
 def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) -> dict:
     """Run sampling, selection, sheets, transcript, proxy, manifest and zipping. Returns the manifest."""
-    from PIL import Image
+    from PIL import Image, ImageChops
     info = probe(video)
     duration = info["duration"]
     start = opts.start
@@ -1358,6 +1532,15 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
     audio = {"available": False, "reason": "turned off with --no-audio"}
     if not opts.no_audio and opts.audio_mb > 0:
         audio = build_audio(video, bundle, start, span_end, int(opts.audio_mb * 1048576))
+
+    pointer = {"available": False, "reason": "turned off with --no-pointer"}
+    if not opts.no_pointer:
+        print("      following the mouse pointer or pen ...")
+        keep = None
+        if mask:
+            keep = ImageChops.invert(Image.frombytes("L", (SIG_W, SIG_H), mask["cells"]))
+            keep = keep.resize(pointer_size(info), Image.NEAREST)
+        pointer = track_pointer(pointer_pictures(video, start, last_t + step, info), keep)
 
     chapters = sorted(({"t": float(c["t"]), "title": str(c.get("title") or "")}
                        for c in (meta.get("chapters") or [])), key=lambda c: c["t"])
@@ -1507,6 +1690,7 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
         "transcript": transcript,
         "proxy": proxy,
         "audio": audio,
+        "pointer": pointer,
         "files": files,
         "parts": part_names,
         "notes": notes,
@@ -1601,6 +1785,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--audio-mb", type=float, default=20.0,
                    help="largest size of the sound track; longer videos get a lower bit rate (default 20)")
     p.add_argument("--no-audio", action="store_true", help="leave the sound out of the bundle")
+    p.add_argument("--no-pointer", action="store_true", help="do not follow the mouse pointer or pen")
     p.add_argument("--max-zip-mb", type=float, default=25.0,
                    help="split the bundle into zip parts of at most this size; 0 for one zip (default 25)")
     p.add_argument("--no-full-frames", action="store_true", help="leave the full-size frames out of the bundle")
@@ -1724,6 +1909,9 @@ def main(argv=None) -> int:
             print(f"      sound: {audio['bytes'] / 1048576:.1f} MB at {audio['kbps']} kbit/s, for transcription")
         else:
             print(f"      sound: none ({audio['reason']})")
+        pointer = manifest["pointer"]
+        print("      pointer: " + (f"{pointer['moves'].count(';') + 1} moves followed" if pointer["available"]
+                                  else f"none ({pointer['reason']})"))
         tr = manifest["transcript"]
         if tr["available"]:
             how = "drawn under each tile" if tr["drawn_on_sheets"] else "in captions_by_frame.txt only"

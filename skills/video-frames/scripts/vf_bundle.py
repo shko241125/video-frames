@@ -7,11 +7,11 @@
     vf_bundle.py find DIR "words" [--max 20]
     vf_bundle.py frames DIR START END
     vf_bundle.py zoom DIR START END [--cols 2] [--max 6] [-o OUT.jpg]
-    vf_bundle.py strip DIR START END [--cols 4] [--max 16] [-o OUT.jpg]
+    vf_bundle.py strip DIR START END [--cols 4] [--max 20] [-o OUT.jpg]
     vf_bundle.py still DIR TIME [-o OUT.jpg]
     vf_bundle.py crop DIR FRAME [--box x0,y0,x1,y1] [-o OUT.jpg]
     vf_bundle.py transcribe DIR [--terms FILE] [--lang ko] [--start T --end T]
-    vf_bundle.py words DIR START END
+    vf_bundle.py words DIR START END [--lines]
     vf_bundle.py clip DIR START END [-o OUT.mp4]
 
 zoom shows kept frames larger. strip and still read the proxy video, which holds
@@ -321,9 +321,13 @@ def print_plan(bundle: Path, manifest: dict, report=None, sheet_no=None) -> None
             print("  transcribe DIR --terms FILE turns it into text (read the sheets first and list the terms on screen)")
     elif audio.get("reason"):
         print(f"SOUND  none: {audio['reason']}")
+    if isinstance(manifest.get("pointer"), dict) and manifest["pointer"].get("available"):
+        print("POINTER  the mouse pointer or pen was followed: vf_focus.py point DIR shows what \"this\" and \"here\" mean")
     if tr.get("kind") == "asr":
         print(f"CAPTIONS  {tr['segments']} lines, transcribed here with {tr.get('model')}, lang={tr.get('lang')}")
-        print(f"  grouped by frame: {bundle / ASR_TEXT}   words DIR START END lists single words with their times")
+        if (bundle / ASR_TEXT).is_file():
+            print(f"  grouped by frame: {bundle / ASR_TEXT}")
+        print("  words DIR START END --lines prints a span line by line; without --lines, word by word with times")
         print("  a word marked (?) was heard with low confidence; machine transcription can also be wrong without a mark")
         if tr.get("replaces"):
             print(f"  used instead of the video's own {tr['replaces']} captions, which are still in transcript.txt")
@@ -342,6 +346,8 @@ def print_plan(bundle: Path, manifest: dict, report=None, sheet_no=None) -> None
         print("CAPTIONS  none" + (" yet: transcribe the sound to learn what was said" if audio.get("available") else
                                   ": there is no record of what was said, only of what was shown"))
     for note in manifest.get("notes") or []:
+        if tr.get("kind") == "asr" and note.startswith("No captions were available, but the sound"):
+            continue                                     # done
         print(f"NOTE  {note}")
     if report is not None:
         print(f"FILES  {len(report['ok'])} verified, {len(report['missing'])} missing, {len(report['bad'])} damaged")
@@ -706,6 +712,16 @@ def cmd_words(args) -> int:
     if end < start:
         raise YtFramesError("END must not be earlier than START")
     segments = _segments(bundle, manifest)
+    if args.lines:
+        shown = None
+        for seg in segments:
+            if start - 1e-6 <= seg["t"] + max(0.0, seg.get("d") or 0) and seg["t"] <= end + 1e-6:
+                fr = frame_at(manifest, seg["t"])
+                if fr["n"] != shown:
+                    shown = fr["n"]
+                    print(f" over frame #{shown:03d} (from {fmt_ts(fr['t'])}, sheet {fr['sheet']}):")
+                print(f"  [{fmt_ts(seg['t'])}] {seg['text']}")
+        return 0
     if not any(s.get("w") for s in segments):
         raise YtFramesError("the captions of this bundle have no word times"
                             + ("; run transcribe first" if (manifest.get("audio") or {}).get("available") else ""))
@@ -1087,7 +1103,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("start")
     a.add_argument("end")
     a.add_argument("--cols", type=int, default=4)
-    a.add_argument("--max", type=int, default=16)
+    a.add_argument("--max", type=int, default=20)
     a.add_argument("--caption-lines", type=int, default=3)
     a.add_argument("--font", default=None)
     a.add_argument("-o", "--out", default=None)
@@ -1117,6 +1133,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("dir")
     a.add_argument("start")
     a.add_argument("end")
+    a.add_argument("--lines", action="store_true", help="whole caption lines instead of single words")
     a.set_defaults(func=cmd_words)
     a = sub.add_parser("clip", help="a span of up to 10 minutes as a small video with sound, to send to the user")
     a.add_argument("dir")
