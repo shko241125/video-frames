@@ -10,13 +10,15 @@
     vf_bundle.py strip DIR START END [--box x0,y0,x1,y1] [--cols 4] [--max 20] [-o OUT.jpg]
     vf_bundle.py still DIR TIME [-o OUT.jpg]
     vf_bundle.py crop DIR FRAME [--box x0,y0,x1,y1] [-o OUT.jpg]
+    vf_bundle.py board DIR [--at TIME | --make] [-o OUT]
     vf_bundle.py transcribe DIR [--terms FILE] [--lang ko] [--start T --end T]
     vf_bundle.py words DIR START END [--lines]
     vf_bundle.py clip DIR START END [-o OUT.mp4]
 
 zoom shows kept frames larger. strip and still read the proxy video, which holds
 every sampled second, so they also show moments between kept frames. crop
-enlarges the part of a frame that changed. transcribe turns the bundle's sound
+enlarges the part of a frame that changed. board lists the pictures of a filmed
+board without the person in front of it, or makes them. transcribe turns the bundle's sound
 into text with word times, using the terms you read on screen as hints; words
 lists each word of a span next to the frame it was spoken over. clip plays a span
 back: a short video of the screen with its sound.
@@ -46,7 +48,8 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ytframes import (AUDIO_NAMES, MAX_SHEET_EDGE, PROXY_NAME, SCHEMA, TEXT_SIZE, YtFramesError, _font,  # noqa: E402
-                      assign_captions, build_sheet, caption_text, fmt_ts, font_covers, frame_label, parse_ts, save_image, raise_ink, set_font)
+                      assign_captions, board_picture, board_story, build_sheet, caption_text, clean_board, clean_pages,
+                      fmt_ts, font_covers, frame_label, hatch, parse_ts, raise_ink, read_board, save_image, set_font)
 
 READABLE = ("video-frames/1", "video-frames/2", "video-frames/3")
 
@@ -57,6 +60,7 @@ ALLOWED = [
     re.compile(r"^captions_by_frame\.txt$"),
     re.compile(r"^sheets/sheet_\d{3,6}\.(jpg|webp)$"),
     re.compile(r"^frames/f_\d{6,9}\.(jpg|webp)$"),
+    re.compile(r"^boards/board_\d{3}\.(jpg|webp)$"),
     re.compile(r"^proxy\.mp4$"),
     re.compile(r"^audio\.(opus|m4a)$"),
 ]
@@ -335,6 +339,11 @@ def print_plan(bundle: Path, manifest: dict, report=None, sheet_no=None) -> None
     else:
         print("PROXY  none" + (f": {proxy['reason']}" if proxy.get("reason") else " (bundle made by an older ytframes)")
               + ". Only the kept frames can be viewed.")
+    boards = board_pages(manifest)
+    if boards:
+        print(f"BOARDS  {len(boards)} pictures of the board without the person, {bundle / boards[0]['file']} and on: board DIR lists them")
+    elif smp.get("board") and proxy.get("available"):
+        print("BOARDS  none stored: board DIR --make puts the board together without the person")
     audio = manifest.get("audio") or {}
     if audio.get("available"):
         here = "" if (bundle / audio["file"]).is_file() else "  [MISSING: its zip part was not provided]"
@@ -1379,6 +1388,84 @@ def screen_at(bundle: Path, manifest: dict, t: float, out: Path) -> bool:
             tmp.cleanup()
 
 
+def board_pages(manifest: dict) -> list:
+    """The stored pictures of the board without the person, in time order."""
+    pages = (manifest.get("boards") or {}).get("pages") if isinstance(manifest.get("boards"), dict) else None
+    return [p for p in pages or [] if isinstance(p, dict) and p.get("file") in manifest["files"]
+            and str(p["file"]).startswith("boards/")]
+
+
+def board_line(page: dict) -> str:
+    line = f"written {fmt_ts(page['since'])} - {fmt_ts(page['t'])}"
+    if page.get("unseen"):
+        line += f", {max(1, round(100 * page['unseen']))}% never seen (slanted lines)"
+    if page.get("borrowed"):
+        line += ", parts seen only at " + ", ".join(fmt_ts(t) for t in page["borrowed"])
+    return line
+
+
+def board_shot(bundle: Path, manifest: dict, t: float, out: Path) -> bool:
+    """Write the first stored picture of the board without the person that is not earlier than t."""
+    from PIL import Image
+    page = next((p for p in board_pages(manifest) if p["t"] >= t - 1e-6 and (bundle / p["file"]).is_file()), None)
+    if page is None:
+        return False
+    with Image.open(bundle / page["file"]) as im:
+        save_image(im.convert("RGB"), out, 85)
+    return True
+
+
+def cmd_board(args) -> int:
+    bundle = Path(args.dir)
+    manifest = load(bundle)
+    stored = board_pages(manifest)
+    if args.at is None and not args.make:
+        if not stored:
+            on_board = manifest["sampling"].get("board")
+            raise YtFramesError("this bundle has no pictures of a board without the person"
+                                + ("; board DIR --make puts them together from the proxy video" if on_board else
+                                   " (no person in front of a board was recognised; if there is one, try board DIR --at TIME)"))
+        for page in stored:
+            here = "" if (bundle / page["file"]).is_file() else "  [MISSING: its zip part was not provided]"
+            print(f"  {page['n']:>3}  {fmt_ts(page['t']):>8}  {bundle / page['file']}  {board_line(page)}{here}")
+        print("each shows all writing just before some of it was wiped, covered or turned away; no single second looked like that")
+        return 0
+    proxy, ticks = _proxy(bundle, manifest)
+    smp = manifest["sampling"]
+    step = 1.0 / smp["fps"]
+    first, last, at = 0, ticks - 1, None
+    if args.at is not None:
+        t = parse_ts(args.at)
+        if t < smp["start"] - 1e-6 or t > smp["end"] + 1e-6:
+            raise YtFramesError(f"{fmt_ts(t)} is outside the captured range {fmt_ts(smp['start'])} - {fmt_ts(smp['end'])}")
+        at = _tick_of(manifest, t, ticks)
+        first, last = max(0, at - round(600 / step)), min(last, at + round(300 / step))
+    faint = smp.get("ink_raised")
+    with tempfile.TemporaryDirectory(prefix="vf_board_") as tmp:
+        files = proxy_frames(proxy, first, last, Path(tmp))
+        board = read_board((board_picture(p) for p in files), step)
+        if at is not None:
+            image, cells = clean_board(board_story(board, step), files, at - first)
+            out = Path(args.out) if args.out else bundle / f"board_{at:06d}.jpg"
+            made = [(out, image, cells, at, None)]
+        else:
+            folder = Path(args.out) if args.out else bundle / "boards_made"
+            made = [(folder / f"board_{n:03d}.jpg", p["image"], p["cells"], p["tick"], p["since"])
+                    for n, p in enumerate(clean_pages(files, board, step)[0], start=1)]
+    if not made:
+        raise YtFramesError("no writing that stayed for a few seconds was found")
+    for out, image, cells, tick, since in made:
+        image = raise_ink(image) if faint else image
+        hatch(image, cells)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        image.save(out, quality=90)
+        page = {"since": _tick_time(manifest, since or 0), "t": _tick_time(manifest, tick), "unseen": len(cells) / 576}
+        print(f"board {_tick_label(manifest, tick)}: {out}" + (f"  {board_line(page)}" if since is not None else
+              f"  {max(1, round(100 * page['unseen']))}% never seen (slanted lines)" if cells else ""))
+    print("put together from many seconds of the proxy video (proxy quality); no single second looked like that")
+    return 0
+
+
 def cmd_clip(args) -> int:
     from PIL import Image
     bundle = Path(args.dir)
@@ -1551,6 +1638,12 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--pad", type=float, default=0.04)
     a.add_argument("-o", "--out", default=None)
     a.set_defaults(func=cmd_crop)
+    a = sub.add_parser("board", help="the writing on a filmed board without the person in front of it")
+    a.add_argument("dir")
+    a.add_argument("--at", default=None, metavar="TIME", help="put the board together as it was at this time, from the proxy video")
+    a.add_argument("--make", action="store_true", help="make all pages from the proxy video (bundles made before 3.6.0)")
+    a.add_argument("-o", "--out", default=None, help="file for --at, folder for --make")
+    a.set_defaults(func=cmd_board)
     a = sub.add_parser("transcribe", help="turn the bundle's sound into text with word times (needs faster-whisper)")
     a.add_argument("dir")
     a.add_argument("--terms", default=None, help="text file of names and terms read on screen, one per line or comma-separated")

@@ -33,12 +33,12 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ytframes import AUDIO_NAMES, YtFramesError, fmt_ts, parse_ts  # noqa: E402
-from vf_bundle import UNSURE, _is_audio, _segments, load, screen_at  # noqa: E402
+from vf_bundle import UNSURE, _is_audio, _segments, board_shot, load, screen_at  # noqa: E402
 
 SCHEMA = "video-frames-study/1"
 KINDS = ("recall", "explain", "apply", "listen")
 SOURCES = ("said", "shown", "both", "added")
-IMAGE = ("back", "front", "none")
+IMAGE = ("back", "front", "board", "none")
 NEAR = 20.0              # a quote is looked for this many seconds around the time given
 SAME = 0.8               # likeness that still counts as the same words (spelling corrected from the screen)
 CLIP_MIN, CLIP_MAX = 4.0, 15.0
@@ -542,7 +542,8 @@ def cmd_cards(args) -> int:
             picture = audio = ""
             if item["image"] != "none":
                 shot = Path(tmp) / f"{stem}.jpg"
-                if screen_at(bundle, manifest, item["t"], shot):
+                if (item["image"] == "board" and board_shot(bundle, manifest, item["t"], shot)) \
+                        or screen_at(bundle, manifest, item["t"], shot):
                     media.append(str(shot))
                     picture = f'<img src="{shot.name}">'
             if item["clip"] and sound:
@@ -570,7 +571,7 @@ def cmd_cards(args) -> int:
                 item["id"], safe(item["q"]), safe(item["a"]),
                 "<ul>" + "".join(f"<li>{safe(p)}</li>" for p in item["points"]) + "</ul>" if item["points"] else "",
                 f"{label['mistake']}: {safe(notes[-1])}" if notes else "", safe(item["quote"]),
-                picture if item["image"] == "front" else "", picture if item["image"] == "back" else "",
+                picture if item["image"] == "front" else "", picture if item["image"] in ("back", "board") else "",
                 audio if listen else "", "" if listen else audio, where]))
         package = genanki.Package(deck)
         package.media_files = media

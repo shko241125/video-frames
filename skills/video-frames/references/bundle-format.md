@@ -11,6 +11,7 @@ transcript.json          [{"t": seconds, "d": seconds, "text": "...", "w": [[sec
 transcript.txt           "[m:ss] text" per line                          (only with captions)
 captions_by_frame.txt    captions grouped under each kept frame, with chapter lines (only with captions)
 sheets/sheet_001.webp    contact sheets, long edge at most 1568 px (.jpg with --format jpg)
+boards/board_001.webp    a filmed board without the person in front of it, put together from many ticks (since 3.6.0)
 audio.opus               the sound, mono 16 kHz speech audio (audio.m4a when ffmpeg has no Opus encoder)
 proxy.mp4                every sampled tick as a silent video, one frame per tick
 frames/f_000123.webp     kept frames at capture size; the number is the tick
@@ -72,6 +73,7 @@ sits with the picture it was spoken over.
 | `sampling` | `preset`, `fps`, `start`, `end`, `height`, `image_format`, `dedup`, `change_threshold_pct`, `cell_delta`, `fine_delta`, `max_gap`, `grid` `[cols, rows]`, `max_sheets`, `motion_mask` (`{"area_pct","box"}` or `null`), `board` (since 3.4.3; true when frames were chosen by the board rule below), `ink_raised` (since 3.5.0; true when faint writing was made darker on sheets and frames, never in the proxy), and the counts below |
 | `frames[]` | one per kept frame, in time order (below) |
 | `sheets[]` | `n`, `file`, `t_start`, `t_end`, `frames` `[first n, last n]`, `size` `[w, h]`, `transcript` `[first index, last index]` or `null` |
+| `boards` | since 3.6.0. `pages` (empty when no board was recognised or with `--no-clean-board`): `n`, `file`, `t`, `since` (what is new on it was written between `since` and `t`), `unseen` (share of the picture nobody could see, hatched), `borrowed` (times of other pages from which hidden parts were taken); `left_out`: pages over the limit of 60 |
 | `transcript` | `available`; with captions also `segments`, `kind` (`manual`, `auto`, `file`), `lang`, `drawn_on_sheets`, `word_times`, and `not_drawn_reason` when the font could not draw them |
 | `proxy` | `available`; when true `file`, `ticks`, `codec`, `height`, `bytes`; when false `reason` |
 | `audio` | `available`; when true `file`, `codec`, `kbps`, `sample_rate`, `start`, `duration`, `bytes`; when false `reason` |
@@ -170,6 +172,15 @@ is not just a pointer, or when `max_gap` seconds have passed. Around that rule:
    With nothing new a frame is kept every 4 x `max_gap`. Over the budget, the frame goes first
    whose writing the other kept frames show too.
    Filmed lectures in which the camera follows the speaker all the time do not qualify.
+   **Clean boards** (since 3.6.0, `--no-clean-board` turns them off) are put together from the same reading.
+   What was taken for content but looks wholly unlike what the cell shows most of the time, and gave way to that again
+   without a camera move, was a person standing still. A *view* ends when the camera moves or a page turns (more than
+   60% of the strokes change at once in five of eight upright strips); a page uses pictures of its own
+   view only. Pages are made at the fewest ticks just before writing goes in 6 or more cells side by side, then for
+   what is on none of these yet in 8 or more cells; not in views shorter than 10 s. Smaller marks can be missing. Each cell comes from up to 7 pictures in which it was uncovered, each pixel is their
+   median, and the light is evened out between cells. Cells hidden in all of the view are taken from another page
+   that shows the same everywhere else, or hatched. A page whose writing is all on one other page is dropped,
+   and so is one with more than 40% hidden.
 6. **Scene end.** When a change is kept, the last quiet sample before it is
    also kept if it shows a content-shaped difference (at least 0.05%) from the
    earlier kept frame that the new frame does not also show.

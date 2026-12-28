@@ -47,7 +47,7 @@ If they only want cards and no session, do "Prepare" and then "Cards".
 | `t` | the moment it is about; its frame goes on the card |
 | `quote` | the words that prove the answer, copied from the captions (5 to 20 words), original language. The card and the replay play the line up to the end of these words, so choose the words that finish the thought |
 | `source` | `said`, `shown` (on screen; look at the frame before you write it), `both`, or `added` (your own knowledge; the card says so) |
-| `image` | `back` (default), `front` (the question is about the picture; make sure the picture does not give the answer away), `none` |
+| `image` | `back` (default), `front` (the question is about the picture; make sure the picture does not give the answer away), `board` (on the back, the board without the person from the first page at or after `t`; later writing can be on it; without such a page like `back`), `none` |
 | `end`, `tags` | optional. With `end` the sound is exactly `t` to `end` (at most 60 s): use it when the reason comes well before the conclusion. `tags`: extra Anki tags |
 
 `add` refuses a quote that is not in the captions near `t`. Do not get round

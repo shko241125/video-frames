@@ -33,7 +33,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-__version__ = "3.5.0"
+__version__ = "3.6.0"
 SCHEMA = "video-frames/3"
 
 # Change detection compares two grayscale thumbnails of each frame: a coarse one
@@ -82,6 +82,22 @@ BOARD_GAP = 4            # with nothing new, a frame every so many times --max-g
 BOARD_BUSY = 0.5         # looked for when the usual rule finds more than this share of the seconds changed
 BOARD_REST = 0.7         # and it is a board when this share of the picture rests from one second to the next
 BOARD_CUTS = 3.0         # and the camera jumps or swings less often than this per minute
+
+# The clean board: the writing without the person in front of it, put together from many seconds.
+CLEAN_MAX = 60            # pages at most
+CLEAN_LAYERS = 7          # each pixel is the middle one of this many pictures ...
+CLEAN_PICTURES = 40       # ... for as many cells as this many pictures can give that
+CLEAN_NEAREST = 90        # and is looked for in as many uncovered pictures nearest in time
+CLEAN_CELLS = 6           # a page is made when the writing in this many cells side by side is about to go
+CLEAN_PART = 8             # neighbouring cells of writing that no page shows yet: worth one of its own
+CLEAN_APART = 20          # two looks at a cell differ where they are further apart than this
+CLEAN_JUMP = 0.6          # the camera moved, or a page turned, when more of the writing than this moved at once
+CLEAN_GLANCE = 10.0       # no page of a view that lasted less than this many seconds
+CLEAN_HIDDEN = 0.4        # no page when more of the picture than this was never seen
+CLEAN_FULL = 16           # a cell lacks strokes when this many of its 256 pixels do ...
+CLEAN_NEW = 120           # ... and a page has something of its own when neighbouring cells lack this many
+CLEAN_OWN = 12            # in one view: when this many neighbouring cells had their writing only then
+CLEAN_FAINT = 9           # in place of BOARD_DELTA on a faint board: less noise is left in a clean board
 
 # What kind of video it is decides how sensitive to be and how big to draw.
 PRESETS = {
@@ -990,6 +1006,35 @@ def _ink_amount(picture) -> bytes:
     return band.resize((BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL), Image.BOX).tobytes()
 
 
+def _strokes(picture, delta: int = BOARD_DELTA):
+    """255 where a pixel stands out from its surroundings, in the ink band of a board picture."""
+    from PIL import Image
+    ink = picture.getchannel(3)
+    return Image.frombytes("L", ink.size, ink.tobytes()).point([255 if abs(v - 128) > delta else 0 for v in range(256)])
+
+
+def _turned(before: bytes, now: bytes, changed: bytes) -> float:
+    """How much of the writing moved at once: of eight upright strips of the picture, the share of
+    cells with strokes that changed in the fifth most changed one. A person changes one to three strips; a page that
+    turns or a camera that swings changes them all. before, now: see _ink_amount."""
+    cols, strip = BOARD_W // BOARD_CELL, BOARD_W // BOARD_CELL // 8
+    inked, moved = [0] * 8, [0] * 8
+    for k, (a, b, c) in enumerate(zip(before, now, changed)):
+        if a > 12 or b > 12:
+            inked[k % cols // strip] += 1
+            moved[k % cols // strip] += c > 0
+    return sorted(m / n if n >= 6 else 0.0 for m, n in zip(moved, inked))[3]
+
+
+def _ink_gone(old, new) -> bytes:
+    """Per cell: how many of its 256 pixels stood out before and are now, and all around them, plain."""
+    from PIL import Image, ImageChops
+    tell = [255 if abs(v - 128) > BOARD_DELTA else 0 for v in range(256)]
+    was, now = old.getchannel(3).point(tell), new.getchannel(3).point(tell)
+    gone = ImageChops.subtract(was, _around(now, ImageChops.lighter))
+    return gone.resize((BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL), Image.BOX).tobytes()
+
+
 def _stroke(picture, k: int) -> tuple:
     """(how much darker than the board the strokes in a cell are, how much lighter, how bright the board is there)"""
     x, y = k % (BOARD_W // BOARD_CELL) * BOARD_CELL, k // (BOARD_W // BOARD_CELL) * BOARD_CELL
@@ -1035,6 +1080,7 @@ def read_board(pictures, step: float) -> dict:
     since, seen, many = [0] * count, [0] * count, []     # per cell: its content came, was last seen; per tick: cells renewed
     board = older = before = None
     blank = set()                                        # (tick, cell) of new content without a new stroke: wiped, or uncovered
+    lost, plain = set(), set()                           # (tick, cell) of new content that took strokes away; that has no strokes
     flicker = [0.0] * count                              # share of the ticks on which only the ink of a cell changed
 
     def differs(a, b, spread_a=None, spread_b=None):
@@ -1044,6 +1090,9 @@ def read_board(pictures, step: float) -> dict:
     near = [[y * cols + x for y in range(max(0, k // cols - 1), min(rows, k // cols + 2))
              for x in range(max(0, k % cols - 1), min(cols, k % cols + 2))] for k in range(count)]
     strokes = []                                         # see _stroke, for new writing where nothing was
+    first = {}                                           # tick at which a cell's content was first known: (tick, has strokes)
+    jumps = []                                           # see _turned, per tick
+    looks = {}                                           # (tick, cell): the new content as 4 x 4 pixels
     solid = [0] * count                                  # its content came with a change in colour: it can be a person
     hand, reach, last = [-count] * count, round(BOARD_HAND / step), []
     pictures = iter(pictures)
@@ -1063,6 +1112,8 @@ def read_board(pictures, step: float) -> dict:
         if board is None:
             board, older, before = picture.copy(), picture.copy(), picture
             of_board = of_before = _spread(picture)
+            amount = _ink_amount(picture)
+            jumps.append(0.0)
             covered.append(bytearray(count))
             rest.append(1.0)
             many.append(0)
@@ -1079,6 +1130,8 @@ def read_board(pictures, step: float) -> dict:
         rested = last[0]                                 # the mean of what rests has less noise than one picture
         for n, one in enumerate(last[1:], 2):
             rested = Image.blend(rested, one, 1.0 / n)
+        amount, old_amount = _ink_amount(picture), amount
+        jumps.append(_turned(old_amount, amount, both))
         off = differs(board, picture, of_board, of_picture)
         strong, faint = _board_cells(board, rested, of_board)
         for k in {n for k in range(count) if colour[k] or strong[k] for n in near[k]}:
@@ -1102,15 +1155,26 @@ def read_board(pictures, step: float) -> dict:
             put(board, rested, ready)
             was = differs(older, rested) if brief else bytes(count)
             had, has = _ink_amount(older), _ink_amount(rested)
+            gone = _ink_gone(older, rested) if fresh else None
             for k in fresh:
                 if k not in brief or was[k]:             # else the old content is back
                     new[k].append(i)
+                    if gone[k] > BOARD_SHARE:
+                        lost.add((i, k))
+                    if has[k] <= BOARD_SHARE:
+                        plain.add((i, k))
                     # a shadow or a trembling edge has no more strokes than there were before
                     if has[k] <= had[k] + BOARD_SHARE * (1 if flicker[k] <= BOARD_RESTLESS else 8):
                         blank.add((i, k))
                     elif had[k] <= BOARD_SHARE:          # on empty board: not at its edge, on wood or on the floor
                         strokes.append(_stroke(rested, k))
+            small = rested.resize((cols * 4, rows * 4), Image.BOX)
             for k in ready:                              # writing that was hidden when the video began
+                if not known[k] or new[k][-1:] == [i]:
+                    x, y = k % cols * 4, k // cols * 4
+                    looks[i, k] = small.crop((x, y, x + 4, y + 4)).tobytes()
+                if not known[k]:
+                    first[k] = (i, has[k] > BOARD_SHARE)
                 if not known[k] and i > 2 * hold + 1 and has[k] > BOARD_SHARE * (1 if flicker[k] <= BOARD_RESTLESS else 8):
                     new[k].append(i)
                 known[k], since[k], solid[k] = 1, i, strong[k]
@@ -1120,7 +1184,8 @@ def read_board(pictures, step: float) -> dict:
             if not off[k]:
                 seen[k] = i
         covered.append(bytearray(off))
-    return {"new": new, "blank": blank, "covered": covered, "rest": rest, "strokes": strokes}
+    return {"new": new, "blank": blank, "covered": covered, "rest": rest, "strokes": strokes, "lost": lost, "plain": plain,
+            "first": first, "looks": looks, "jumps": jumps}
 
 
 def board_rest(paths) -> list:
@@ -1259,6 +1324,446 @@ def select_board_frames(times: list, board: dict, max_gap: float, budget: int):
     lost = len(set(candidates) - {item["i"] for item in kept})
     return kept, {"sampled": n, "kept": len(kept), "dropped_similar": n - len(kept) - lost, "dropped_blank": 0,
                   "dropped_transition": 0, "dropped_budget": lost, "blank_ticks": []}
+
+
+# --------------------------------------------------------------------------- clean board
+
+def _apart(a: bytes, b: bytes, delta: int = CLEAN_APART) -> int:
+    """How many of the 4 x 4 pixels of two looks at a cell differ."""
+    return sum(1 for p in range(0, len(a), 4) if max(abs(a[p] - b[p]), abs(a[p + 1] - b[p + 1]), abs(a[p + 2] - b[p + 2])) > delta)
+
+
+def board_story(board: dict, step: float) -> dict:
+    """What read_board saw, told per cell and without the person.
+
+    A view lasts until the camera moves or a page turns; what is hidden all through a view is
+    not known in it. Returns {"views": [first tick of each], "runs": {cell: [(first tick, end)
+    between which it showed the same]}, "writing": [(tick at which the strokes in a cell were
+    complete, tick at which some of them were gone, cell)], "near": [the cells around each cell],
+    "covered": as read_board has it, and also where they stood still}."""
+    from bisect import bisect_right
+    from itertools import accumulate
+    from PIL import Image, ImageFilter
+    cols, rows = BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL
+    covered, looks, first = board["covered"], board["looks"], board["first"]
+    n, count, hold = len(covered), cols * rows, max(1, round(BOARD_HOLD / step) - 1)
+    near = [[y * cols + x for y in range(max(0, k // cols - 1), min(rows, k // cols + 2))
+             for x in range(max(0, k % cols - 1), min(cols, k % cols + 2))] for k in range(count)]
+    grown = [Image.frombytes("L", (cols, rows), bytes(c)).filter(ImageFilter.MaxFilter(3)).tobytes() for c in covered]
+    moving = [[0, *accumulate(g[k] > 0 for g in grown)] for k in range(count)]
+    hidden = [[0, *accumulate(c[k] > 0 for c in covered)] for k in range(count)]
+    starts = [([first[k][0]] if k in first else []) + board["new"][k] for k in range(count)]
+    ghosts = set()                                       # (first tick, cell) of what was a person who stood still
+
+    def views(at_least):
+        """Ticks around which much of the picture became something else, and not in the width of a person only"""
+        strips = [[0] * 8 for _ in range(n + 2)]
+        for k, ticks in board["new"].items():
+            for i in ticks:
+                strips[i][k % cols * 8 // cols] += (i, k) not in ghosts
+        out = [0]
+        for i in range(1, n):
+            each = sorted(map(sum, zip(*strips[max(0, i - 1):i + 2])))
+            if sum(each) >= at_least * count and sum(each[:5]) >= 0.15 * sum(each) and any(strips[i]):
+                if i - out[-1] > hold + 2:
+                    out.append(i)
+                else:
+                    out[-1] = i if out[-1] else 0
+        return out
+
+    wide = views(BOARD_VIEW)
+    jumps = [i for i, share in enumerate(board["jumps"]) if share >= CLEAN_JUMP]
+    def turned(a, b):                                    # a view began between these ticks
+        return any(a < w + 2 and w - 2 <= b for w in wide[1:]) or any(a - hold - 1 <= j <= b for j in jumps)
+
+    for k in range(count):
+        u = starts[k]
+        ends = u[1:] + [n]
+        busy = [(moving[k][b] - moving[k][a]) / max(1, b - a) for a, b in zip(u, ends)]
+        look = [looks[i, k] for i in u]
+        far = [[_apart(p, q, 2 * CLEAN_APART) for q in look] for p in look]     # writing changes few of the 16 points
+        ground = max(range(len(u)), default=0, key=lambda j: sum(e - i for e, i, d in zip(ends, u, far[j]) if d <= 4))
+        rest = [j for j in range(len(u)) if far[ground][j] <= 4]
+        for a, b in zip(rest, rest[1:]):                 # between two sights of the board: all of the cell was covered
+            if max(far[ground][a + 1:b], default=0) >= 11 and not any(u[a + 1] - hold - 1 <= j <= u[b] for j in jumps):
+                ghosts.update((u[j], k) for j in range(a + 1, b) if far[ground][j] >= 5)
+        a = 0
+        while a < len(u):                                # they hid, for a shorter time than it was seen, something that came back
+            for b in range(min(len(u) - 1, a + 10), a + 1, -1):
+                if _apart(look[a], look[b]) <= 3 and not turned(u[a + 1], u[b]) \
+                        and u[b] - u[a + 1] <= u[a + 1] - u[a] + ends[b] - u[b] \
+                        and all(busy[j] >= 0.3 and max(_apart(look[a], look[j]), _apart(look[b], look[j])) >= 6 for j in range(a + 1, b)):
+                    ghosts.update((u[j], k) for j in range(a + 1, b))
+                    a = b - 1
+                    break
+            a += 1
+        left = [j for j in range(len(u)) if (u[j], k) not in ghosts]
+        if len(left) > 1 and left[0] == 0:               # they stood there when the video began
+            later = left[1:]
+            if (busy[0] >= 0.3 and busy[later[0]] <= busy[0] / 2 or far[ground][0] >= 11) \
+                    and not turned(u[later[0]], u[later[0]]) and sum(ends[j] - u[j] for j in later) >= 4 * (ends[0] - u[0]) \
+                    and all(_apart(look[0], look[j]) >= 6 for j in later):
+                ghosts.add((u[0], k))
+                left = later
+        while len(left) > 1:                             # they still stand there when it ends
+            a, b = left[-2:]
+            if (u[b], k) in board["plain"] or busy[b] < 0.5 or turned(u[b], u[b]) or _apart(look[a], look[b]) < 6 \
+                    or ends[a] - u[a] < max(60 / step, 2 * (n - u[b])):
+                break
+            ghosts.add((u[b], k))
+            left.pop()
+
+    wide = views(BOARD_VIEW)
+    jumps = [i for i, share in enumerate(board["jumps"]) if share >= CLEAN_JUMP]
+    begin = sorted({0, *(max(0, w - hold - 1) for w in wide[1:] if not any(w - 2 * hold - 2 <= j <= w for j in jumps)), *jumps})
+    # a person who stood still until the camera moved: unlike the board around, among cells that move
+    means = {key: tuple(sum(look[c::4]) / 16 for c in range(3)) for key, look in looks.items()}
+    runs, writing = {}, []
+    for v, a in enumerate(begin):
+        b = begin[v + 1] if v + 1 < len(begin) else n
+        shown = {}
+        for k in range(count):
+            j = bisect_right(starts[k], b - 1)
+            while j and (starts[k][j - 1], k) in ghosts:
+                j -= 1
+            if j:
+                shown[k] = starts[k][j - 1]
+        for k, i in shown.items():
+            if i + hold < a or i == 0:
+                continue
+            free = (b - i) - (hidden[k][b] - hidden[k][i])
+            if free * step > BOARD_PASSING or (moving[k][b] - moving[k][i]) < 0.6 * (b - i):
+                continue
+            x, y = k % cols, k // cols
+            around = [means[shown[q], q] for yy in range(max(0, y - 5), min(rows, y + 6))
+                      for xx in range(max(0, x - 5), min(cols, x + 6)) for q in (yy * cols + xx,) if q in shown and q != k]
+            ref = bytes(round(sorted(m[c] for m in around)[len(around) // 2]) for c in range(3)) + b"\x80"
+            if _apart(looks[i, k], ref * 16, 2 * CLEAN_APART) >= 10:
+                ghosts.add((i, k))
+
+    covered = [bytearray(c) for c in covered]            # where they stood still is covered as well
+    for k in range(count):
+        for i, end in zip(starts[k], starts[k][1:] + [n + hold]):
+            if (i, k) in ghosts:
+                for j in range(max(0, i - hold), min(n, end - hold)):
+                    covered[j][k] = 1
+        hidden[k] = [0, *accumulate(c[k] > 0 for c in covered)]
+    for k in range(count):
+        u = [i for i in starts[k] if (i, k) not in ghosts]
+        runs[k], began, prev = [], None, None
+        for i, end in zip(u, u[1:] + [n + hold]):
+            a, b = max(0, i - hold), min(n, end - hold)
+            cuts, parts = [a, *(w for w in begin if a < w < b), b], []
+            for c, d in zip(cuts, cuts[1:]):             # behind the person in all of a view: not known there
+                if hidden[k][d] - hidden[k][c] < d - c:
+                    if parts and parts[-1][1] == c:
+                        parts[-1] = (parts[-1][0], d)
+                    else:
+                        parts.append((c, d))
+            inked = (i, k) not in board["plain"] and (i != first.get(k, (None,))[0] or first[k][1])
+            for c, d in parts:
+                took = prev is not None and (prev < c or (i, k) in board["lost"])
+                if began is not None and took:
+                    writing.append((began, prev, k))
+                    began = None
+                if inked and (began is None or (c == a and (i, k) not in board["blank"])):
+                    began = c
+                prev = d
+            runs[k] += parts
+        if began is not None:
+            writing.append((began, prev, k))
+    return {"runs": runs, "writing": writing, "near": near, "views": begin, "covered": covered}
+
+
+def _largest(cells: dict, near: list) -> int:
+    """The sum of the largest group of neighbours among {cell: value}."""
+    left, most = set(cells), 0
+    while left:
+        stack, size = [left.pop()], 0
+        while stack:
+            k = stack.pop()
+            size += cells[k]
+            for m in near[k]:
+                if m in left:
+                    left.discard(m)
+                    stack.append(m)
+        most = max(most, size)
+    return most
+
+
+def board_ends(story: dict, step: float) -> list:
+    """The fewest ticks at which, together, all writing is on the board: each just before some of it goes."""
+    todo, out = sorted((w for w in story["writing"] if w[1] - w[0] >= BOARD_HOLD / step), key=lambda w: w[1]), []
+    for end in sorted({b for _, b, _ in todo}):
+        due = {k for a, b, k in todo if end <= b < end + 10 / step and a < end and not any(a <= t < b for t in out)}
+        if _largest(dict.fromkeys(due, 1), story["near"]) >= CLEAN_CELLS:
+            ready = max(a for a, b, k in todo if k in due and a < end <= b)      # small things wiped just before it
+            out.append(min((b for a, b, _ in todo if max(end - 10 / step, ready, *out[-1:]) < b < end), default=end) - 1)
+    left = [w for w in story["writing"] if w[1] - w[0] >= 2 * BOARD_HOLD / step and not any(w[0] <= t < w[1] for t in out)]
+    while left:                                          # a part whose cells went one by one, behind the person
+        size, tick = 0, 0
+        for t in sorted({b - 1 for _, b, _ in left}):
+            cells = {k for a, b, k in left if a <= t < b}
+            if len(cells) > size:
+                size, tick = max((size, tick), (_largest(dict.fromkeys(cells, 1), story["near"]), t), key=lambda v: v[0])
+        if size < CLEAN_PART:
+            break
+        out.append(tick)
+        left = [w for w in left if not w[0] <= tick < w[1]]
+    return sorted(out)
+
+
+def clean_board(story: dict, paths: list, tick: int, draft: bool = False) -> tuple:
+    """(the board as it was at that tick, without the person; the cells nobody could see in that view)
+
+    Every cell comes from up to CLEAN_LAYERS pictures in which nobody covered it while it showed
+    the same, and every pixel is their middle value: what differs from picture to picture (noise,
+    an arm at the edge of a cell) is gone. The light is evened out between cells."""
+    from PIL import Image, ImageChops, ImageFilter
+    cols, rows = BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL
+    count, covered, near = cols * rows, story["covered"], story["near"]
+    start = max(v for v in story["views"] if v <= tick)
+    stop = min((v for v in story["views"] if v > tick), default=len(covered))
+    want = {}
+    for k in range(count):
+        run = next(((a, b) for a, b in story["runs"][k] if a <= tick < b), None)
+        if run is None:                                  # hidden until later, and empty then
+            later = next((r for r in story["runs"][k] if r[0] > tick), None)
+            if later and later[0] < stop and not any(a <= later[0] < b for a, b, c in story["writing"] if c == k):
+                run = later
+        if run is None:
+            continue
+        free, best = [], []
+        for i in sorted(range(max(start, run[0]), min(stop, run[1])), key=lambda i: abs(i - tick)):
+            if not covered[i][k]:
+                free.append(i)
+                if not any(covered[i][m] for m in near[k]):
+                    best.append(i)
+                    if len(best) == CLEAN_NEAREST:       # enough to choose from
+                        break
+        if len(best) < CLEAN_LAYERS:
+            best += [i for i in free if i not in set(best)][:CLEAN_LAYERS - len(best)]
+        if best:
+            want[k] = set(best)
+    shows, have, used = {}, dict.fromkeys(want, 0), 0
+    for k, ticks in want.items():
+        for i in ticks:
+            shows.setdefault(i, set()).add(k)
+    depth, enough = (3, 12) if draft else (CLEAN_LAYERS, CLEAN_PICTURES)
+    layers, lights = [], []
+    with Image.open(paths[tick]) as im:
+        size = (BOARD_W, BOARD_H) if draft else im.size
+    radius = max(4, size[0] // cols // 2)
+
+    for _ in range(depth):
+        layers.append(Image.new("RGB", size))
+        lights.append(Image.new("RGB", size))
+    while shows:
+        need = {k for k in want if have[k] < min(depth, len(want[k]))}
+        if not need or (used >= enough and min(have.values()) > 0):
+            break
+        low = min(have[k] for k in need)
+        poor = {k for k in need if have[k] == low}
+        i = max(shows, key=lambda i: (len(shows[i] & poor) + 0.3 * len(shows[i] & need) - 0.002 * abs(i - tick), -i))
+        got = shows.pop(i) & need
+        if not got:
+            continue
+        with Image.open(paths[i]) as im:
+            if draft:
+                im.draft("RGB", size)
+            im = im.convert("RGB") if im.size == size else im.convert("RGB").resize(size, Image.BOX)
+        light, used, by = im.filter(ImageFilter.BoxBlur(radius)), used + 1, {}
+        for k in got:
+            by.setdefault(have[k], []).append(k)
+            have[k] += 1
+        for l, ks in by.items():
+            mask = cell_mask(ks, size)
+            layers[l].paste(im, (0, 0), mask)
+            lights[l].paste(light, (0, 0), mask)
+    for l in range(1, depth):                     # cells with fewer pictures repeat them
+        by = {}
+        for k, h in have.items():
+            if h <= l:
+                by.setdefault(l % h, []).append(k)
+        for source, ks in by.items():
+            mask = cell_mask(ks, size)
+            layers[l].paste(layers[source], (0, 0), mask)
+            lights[l].paste(lights[source], (0, 0), mask)
+
+    def middle(pictures):
+        pictures = list(pictures)
+        for a in range(depth):                    # sorts them, pixel by pixel
+            for b in range(a % 2, depth - 1, 2):
+                pictures[b], pictures[b + 1] = (ImageChops.darker(pictures[b], pictures[b + 1]),
+                                                ImageChops.lighter(pictures[b], pictures[b + 1]))
+        return pictures[depth // 2]
+
+    unseen = sorted(set(range(count)) - set(have))
+    if unseen and have:                                  # plain, in the colour of the nearest cell
+        small = middle(layers).resize((cols, rows), Image.BOX)
+        for k in unseen:
+            q = min(have, key=lambda q: (q % cols - k % cols) ** 2 + (q // cols - k // cols) ** 2)
+            small.putpixel((k % cols, k // cols), small.getpixel((q % cols, q // cols)))
+        mask, small = cell_mask(unseen, size), small.resize(size, Image.NEAREST)
+        for picture in layers + lights:
+            picture.paste(small, (0, 0), mask)
+    even = middle(layers).filter(ImageFilter.BoxBlur(radius))
+    out = middle(ImageChops.subtract(ImageChops.add(p, ImageChops.subtract(even, light)), ImageChops.subtract(light, even))
+                 for p, light in zip(layers, lights))
+    return out, unseen
+
+
+def _fit(q: dict, p: dict):
+    """(dx, dy) that moves page p onto page q by their strokes, or None when they do not fit"""
+    from PIL import Image, ImageChops
+
+    def lacking(a, b, dx, dy):
+        there = Image.new("L", b.size)
+        there.paste(b, (dx, dy))
+        return sum(ImageChops.subtract(a, there).resize((16, 9), Image.BOX).tobytes()), abs(dx) + abs(dy), dx, dy
+
+    a, b = q["mine4"], p["wide4"]
+    _, _, x, y = min(lacking(a, b, dx, dy) for dx in range(-10, 11, 2) for dy in range(-2, 3))
+    some, _, x, y = min(lacking(a, b, dx, dy) for dx in range(x - 1, x + 2) for dy in range(y - 1, y + 2))
+    if some > 0.3 * lacking(a, b, 1000, 0)[0]:
+        return None
+    x, y = 4 * x, 4 * y
+    for reach in (2, 1):
+        _, _, x, y = min(lacking(q["mine"], p["wide"], x + dx, y + dy) for dx in (-reach, 0, reach) for dy in (-reach, 0, reach))
+    return x, y
+
+
+def _lacks(q: dict, p: dict, shift: tuple, near: list, where=None) -> int:
+    """Strokes of page q that are not on page p, moved by shift: the most that lie together, as noise does not."""
+    from PIL import Image, ImageChops
+    cols, rows = BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL
+    there = Image.new("L", (BOARD_W, BOARD_H))
+    there.paste(p["wide"], shift)
+    few = ImageChops.subtract(q["mine"], there)
+    per = few.resize((cols, rows), Image.BOX).tobytes()
+    return _largest({k: v for k, v in enumerate(per) if v >= CLEAN_FULL and (where is None or k in where)}, near)
+
+
+def join_pages(pages: list, near: list) -> tuple:
+    """(the numbers of the pages to keep, how many with writing of their own were too many)
+
+    pages: dicts with "strokes" (see _strokes), "mask" (where writing is), "unseen", "view" (its number)
+    and "wrote" ({(tick, cell)} of the writing there). What is hidden on one page is
+    taken from another that shows the same everywhere both are seen: "from" gets {page: cells}. A
+    page goes when all its writing is on one other, also if the camera came back to a slightly
+    different place, and when most of it is hidden."""
+    from PIL import Image, ImageChops
+    cols, rows = BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL
+    count, small = cols * rows, (BOARD_W // 4, BOARD_H // 4)
+
+    def ready(p):
+        p["mine"] = ImageChops.multiply(p["strokes"], p["mask"])
+        p["wide"] = _around(_around(p["strokes"], ImageChops.lighter), ImageChops.lighter)
+        p["mine4"], p["wide4"] = p["mine"].resize(small, Image.BOX), p["wide"].resize(small, Image.BOX)
+        p["amount"] = p["mine"].histogram()[255]
+
+    for p in pages:
+        ready(p)
+        p["from"] = {}
+    alone = [dict(p) for p in pages]
+    for n, q in enumerate(pages):
+        own = alone[n]
+        for m in sorted(range(len(pages)), key=lambda m: abs(m - n)):
+            hidden, p = set(q["unseen"]), alone[m]
+            cells = hidden - set(p["unseen"])
+            both = set(range(count)) - set(own["unseen"]) - set(p["unseen"])
+            if m == n or not cells or len(both) < 0.4 * count:
+                continue
+            fit = _fit(own, p)
+            if fit is None or abs(fit[0]) + abs(fit[1]) > 2 or _lacks(p, own, (-fit[0], -fit[1]), near, both) >= CLEAN_NEW:
+                continue
+            mine = ImageChops.multiply(own["mine"], cell_mask(both, (BOARD_W, BOARD_H)))
+            if ImageChops.subtract(mine, p["wide"]).histogram()[255] > 0.2 * mine.histogram()[255]:
+                continue
+            q["from"][m], q["unseen"] = sorted(cells), sorted(hidden - cells)
+            flat = cell_mask(cells, (BOARD_W, BOARD_H))
+            for key in ("strokes", "mask"):
+                q[key] = q[key].copy()
+                q[key].paste(p[key], (0, 0), flat)
+        if q["from"]:
+            ready(q)
+
+    memory = {}
+
+    def own_part(q, p):
+        if (q, p) not in memory:
+            one, other = pages[q], pages[p]
+            fit = (0, 0) if one["view"] == other["view"] else _fit(one, other)
+            own = one["amount"] if fit is None else _lacks(one, other, fit, near)
+            if one["view"] == other["view"] and own >= CLEAN_NEW / 2 \
+                    and _largest({k: 1 for _, k in one["wrote"] - other["wrote"]}, near) >= CLEAN_OWN:
+                own = max(own, CLEAN_NEW)                # little to see, but written at another time
+            memory[q, p] = own
+        return memory[q, p]
+
+    keep = [q for q in range(len(pages)) if len(pages[q]["unseen"]) <= CLEAN_HIDDEN * count]
+    for q in sorted(keep, key=lambda q: (pages[q]["amount"], q)):
+        if any(p != q and own_part(q, p) < CLEAN_NEW for p in keep):
+            keep.remove(q)
+    found = len(keep)
+    while len(keep) > CLEAN_MAX:                         # leave out those with the least of their own, or the most hidden
+        keep.remove(min(keep, key=lambda q: (min(own_part(q, p) for p in keep if p != q)
+                                             * (1 - 2 * len(pages[q]["unseen"]) / count), q)))
+    return keep, found - len(keep)
+
+
+def cell_mask(cells, size: tuple):
+    """An image of that size, 255 in these cells."""
+    from PIL import Image
+    flat = bytearray((BOARD_W // BOARD_CELL) * (BOARD_H // BOARD_CELL))
+    for k in cells:
+        flat[k] = 255
+    return Image.frombytes("L", (BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL), bytes(flat)).resize(size, Image.NEAREST)
+
+
+def hatch(image, cells) -> None:
+    """Draw thin slanted lines over cells whose content nobody could see."""
+    from PIL import Image, ImageDraw
+    if cells:
+        lines = Image.new("L", image.size)
+        draw = ImageDraw.Draw(lines)
+        for x in range(-image.height, image.width, max(6, image.width // 100)):
+            draw.line([(x, image.height), (x + image.height, 0)], fill=110)
+        image.paste((128, 128, 128), (0, 0), Image.composite(lines, Image.new("L", image.size), cell_mask(cells, image.size)))
+
+
+def clean_pages(paths: list, board: dict, step: float) -> tuple:
+    """([{"tick", "since", "image", "unseen": share of the picture, "borrowed": [ticks]}], pages left out)
+
+    The board without the person, once for each time some writing was about to go: together the
+    pages have all writing that stayed for a few seconds. since: the tick after which what is new on the page was written."""
+    story, faint = board_story(board, step), is_faint(board["strokes"])
+    count, near, views = len(story["near"]), story["near"], [*story["views"], len(paths)]
+    glance = {i for a, b in zip(views, views[1:]) if b - a < CLEAN_GLANCE / step for i in range(a, b)}
+    ends = [i for i in board_ends(story, step) if i not in glance or len(views) == 2]
+    pages = []
+    for tick in ends:
+        image, unseen = clean_board(story, paths, tick, draft=True)
+        wrote = {(a, k) for a, b, k in story["writing"] if a <= tick < b}
+        pages.append({"strokes": _strokes(_board_from(image), CLEAN_FAINT if faint else BOARD_DELTA), "unseen": unseen,
+                      "mask": cell_mask({m for _, k in wrote for m in near[k]}, image.size), "wrote": wrote,
+                      "view": sum(v <= tick for v in story["views"])})
+    keep, left_out = join_pages(pages, near)
+    sharp, out = {}, []
+    for q in keep:
+        for m in (q, *pages[q]["from"]):
+            if m not in sharp:
+                sharp[m] = clean_board(story, paths, ends[m])[0]
+        image = sharp[q].copy()
+        for m, cells in pages[q]["from"].items():
+            image.paste(sharp[m], (0, 0), cell_mask(cells, image.size))
+        before = out[-1]["tick"] if out else -1
+        fresh = [a for a, b, k in story["writing"] if before < a <= ends[q] < b]
+        out.append({"tick": ends[q], "since": min(fresh, default=before + 1), "image": image, "cells": pages[q]["unseen"],
+                    "unseen": round(len(pages[q]["unseen"]) / count, 3), "borrowed": sorted(ends[m] for m in pages[q]["from"])})
+        for m in [m for m in sharp if m < q - 8]:        # not needed soon: keep memory small
+            del sharp[m]
+    return out, left_out
 
 
 # --------------------------------------------------------------------------- pointer
@@ -1832,6 +2337,7 @@ sheets/      contact sheets: the kept frames in time order, each tile captioned
              with its frame number and the time it was on screen; pink corner
              brackets mark what changed since the tile before
 frames/      the kept frames at full capture size (for a closer look)
+boards/      for a filmed board: the writing without the person in front of it
 proxy.mp4    every sampled second as a small silent video, one frame per
              second sampled, so any moment between kept frames can be looked up
 audio.*      the sound as small mono speech audio, so the words can be transcribed
@@ -1901,6 +2407,7 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
         kept, stats = select_frames(times, sigs, opts.threshold, opts.max_gap, budget, dedup=not opts.no_dedup)
         found = stats["dropped_budget"] + sum(1 for item in kept if item["reason"] != "interval")
         on_board = faint = False
+        boards = {"pages": [], "left_out": 0}
         if not opts.no_dedup and not opts.no_board and found > BOARD_BUSY * len(sampled):
             if is_board(board_rest(f["path"] for f in sampled), step):     # the changes were the person's
                 board = read_board((board_picture(f["path"]) for f in sampled), step)
@@ -1937,6 +2444,18 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
             frames.append({"n": n, "tick": src["tick"], "t": src["t"], "until": round(until, 3),
                            "score": item["score"], "reason": item["reason"], "changed_box": box,
                            "skipped_changes": item["skipped"], "file": rel})
+
+        if on_board and not opts.no_clean_board:
+            print("      putting the board together without the person in front of it ...")
+            (bundle / "boards").mkdir()
+            pages, boards["left_out"] = clean_pages([f["path"] for f in sampled], board, step)
+            for n, page in enumerate(pages, start=1):
+                image = raise_ink(page["image"]) if faint else page["image"]
+                hatch(image, page["cells"])
+                rel = f"boards/board_{n:03d}.{ext}"
+                save_image(image, bundle / rel, max(opts.quality, 80))
+                boards["pages"].append({"n": n, "file": rel, "t": times[page["tick"]], "since": times[page["since"]],
+                                        "unseen": page["unseen"], "borrowed": [times[i] for i in page["borrowed"]]})
 
         proxy = {"available": False, "reason": "turned off with --proxy-mb 0"}
         if opts.proxy_mb > 0:
@@ -2034,7 +2553,7 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
     order = ["README.txt"]
     if transcript["available"]:
         order += ["transcript.json", "transcript.txt", "captions_by_frame.txt"]
-    order += [s["file"] for s in sheets]
+    order += [s["file"] for s in sheets] + [p["file"] for p in boards["pages"]]
     if audio["available"]:
         order.append(audio["file"])
     if proxy["available"]:
@@ -2060,6 +2579,11 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
         notes.append("The writing on this board is faint, so every line darker than its surroundings was made darker on the "
                      "sheets and frames. Smudges and wiped writing show more than in the room, and faces look rough; "
                      "still DIR TIME --original shows a second as filmed.")
+    if boards["pages"]:
+        notes.append(f"boards/ has {len(boards['pages'])} pictures of the board without the person, put together from many "
+                     "seconds: each shows the writing just before some of it was wiped, covered or turned away. No single "
+                     "second looked like that. Slanted lines mark places that nobody could see."
+                     + (f" {boards['left_out']} more were left out." if boards["left_out"] else ""))
     if stats["dropped_budget"]:
         notes.append(f"{stats['dropped_budget']} changed frames were left out to fit --max-sheets; "
                      + ("those whose writing other frames show too" if on_board
@@ -2111,6 +2635,7 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
                      "board": on_board, "ink_raised": faint, **stats},
         "frames": frames,
         "sheets": sheets,
+        "boards": boards,
         "transcript": transcript,
         "proxy": proxy,
         "audio": audio,
@@ -2200,6 +2725,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="do not ignore an area that moves all the time (inset camera, clock, burned-in subtitles)")
     p.add_argument("--no-board", action="store_true",
                    help="do not treat a person in front of a board specially: keep a frame whenever the picture changes")
+    p.add_argument("--no-clean-board", action="store_true",
+                   help="do not make the pictures of a board without the person in front of it")
     p.add_argument("--no-raise-ink", action="store_true",
                    help="do not make the strokes of faint writing on a light board darker")
     p.add_argument("--grid", default=None, help="tiles per sheet as COLSxROWS (default from the preset: 3x3)")
@@ -2331,6 +2858,9 @@ def main(argv=None) -> int:
                   "with the board least covered; --no-board turns this off")
         if s["ink_raised"]:
             print("      the writing is faint: its strokes were made darker on sheets and frames; --no-raise-ink turns this off")
+        if manifest["boards"]["pages"]:
+            print(f"      {len(manifest['boards']['pages'])} pictures of the board without the person: "
+                  f"{out_dir / 'bundle' / 'boards'}; --no-clean-board turns this off")
         proxy = manifest["proxy"]
         if proxy["available"]:
             print(f"      proxy video: all {proxy['ticks']} sampled seconds in {proxy['bytes'] / 1048576:.1f} MB "

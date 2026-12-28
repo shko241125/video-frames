@@ -65,7 +65,7 @@ counts and how large the tiles are drawn:
 Other useful options: `--start 1:30 --end 9:00` for a part of a long video,
 `--max-sheets N` to change the size of the result (default 20 sheets),
 `--subs FILE` to supply captions the site does not have, `--no-full-frames` for
-a smaller upload, `--no-audio` to leave the sound out, `--no-board` when a person in front of a board was recognised wrongly (step 3), `--no-raise-ink` to keep faint whiteboard writing as filmed (step 3), `--no-motion-mask` when an area the tool ignored as constant
+a smaller upload, `--no-audio` to leave the sound out, `--no-board` when a person in front of a board was recognised wrongly (step 3), `--no-raise-ink` to keep faint whiteboard writing as filmed (step 3), `--no-clean-board` to leave out the pictures of the board without the lecturer (step 3), `--no-motion-mask` when an area the tool ignored as constant
 motion turns out to matter (see step 3). `python ytframes.py --help` lists the
 rest.
 
@@ -146,6 +146,21 @@ the board shows the letter).
 An hour of lecture with a camera that swings between two boards has more pieces of writing than
 20 sheets hold: when many tiles say `not shown`, `strip` those spans, or ask for a rerun in
 halves with `--start` and `--end` if every step matters.
+A plan line `BOARDS` means the bundle has pictures of the board **without the person**: every part taken
+from seconds in which nobody covered it. `board <dir>` lists them, each with the time span in which its
+writing was new. There is one for each time some writing was about to be wiped or turned away, so together
+they hold nearly all writing that stayed for some seconds, usually on far fewer pictures than the sheets. View them all
+after the sheets: they are the place to read whole formulas, and the pictures to put into notes. Four rules:
+- No single second looked like that. Say "the board at about 12:10, put together", not "at 12:10 one sees",
+  and take the order in which things were written from the sheets.
+- Slanted lines mark places nobody could see. Something may be written there: never call them empty.
+- Dark or skin-coloured blots and blurred patches are what is left of someone who stood still. Before you quote a
+  symbol next to one, or one that decides something, check it on a frame or with `still`.
+- Writing that was gone after a few seconds, on a view shown for less than ten, or too dim to
+  detect has no page of its own.
+`board <dir> --at 8:30` puts the board together for any second from the proxy (lower quality), and
+`board <dir> --make` makes all pages for a bundle from before 3.6.0. When a camera swings all
+the time there can be dozens of pages with pieces missing: use `--at` for the moments that matter.
 A `NOTE` that "the writing on this board is faint" (a whiteboard filmed from the back of a room) means
 every line was made darker on the sheets and frames, and in what `still`, `strip` and `point` draw.
 Wiped writing, smudges and shadows then show more than they did in the room: do not report a pale
@@ -255,6 +270,7 @@ python3 -I scripts/vf_bundle.py zoom  <dir> 2:30 3:10      # larger sheet of the
 python3 -I scripts/vf_bundle.py strip <dir> 2:30 2:45      # every sampled second of that span, from the proxy
 python3 -I scripts/vf_bundle.py still <dir> 2:37           # that exact second as one picture, from the proxy
 python3 -I scripts/vf_bundle.py crop  <dir> 12             # frame #12's bracketed region, enlarged (--box to choose)
+python3 -I scripts/vf_bundle.py board <dir>                # a filmed board without the person: the stored pages (--at 8:30, --make)
 python3 -I scripts/vf_bundle.py words <dir> 2:30 2:45      # each word with its time and the frame it was spoken over
 python3 -I scripts/vf_bundle.py clip  <dir> 2:30 2:45      # that span as a short video with sound, to send to the user
 python3 -I scripts/vf_bundle.py plan  <dir> --sheet 4      # one sheet, tile by tile, with captions
@@ -265,6 +281,7 @@ Which one to reach for:
 - **Small text, a formula, a chart value, code**: a 512-pixel tile is for
   orientation, not for reading fine print. Use `crop` on the frame, or open the
   full-size frame (the path `at` prints).
+- **A formula or drawing on a filmed board with somebody in front of it**: `board`; `--at` for one moment.
 - **A moment between two kept frames, motion, an animation, or a span marked
   `(+N changes not shown)`**: use `strip` for the span or `still` for one
   second. These come from the proxy, which is lower quality (360p or 240p):
