@@ -69,7 +69,7 @@ sits with the picture it was spoken over.
 | `schema` | `"video-frames/3"` |
 | `tool` | name and version of the maker |
 | `source` | `kind` (`youtube`, `url`, `file`), `url`, `id`, `title`, `channel`, `duration`, `upload_date`, `language`, `description` (first 5,000 characters), `chapters` `[{"t","title"}]` (from the site, or from "챕터 N:" / "Chapter N" lines of a pasted transcript) |
-| `sampling` | `preset`, `fps`, `start`, `end`, `height`, `image_format`, `dedup`, `change_threshold_pct`, `cell_delta`, `fine_delta`, `max_gap`, `grid` `[cols, rows]`, `max_sheets`, `motion_mask` (`{"area_pct","box"}` or `null`), `board` (since 3.4.3; true when frames were chosen by the board rule below), and the counts below |
+| `sampling` | `preset`, `fps`, `start`, `end`, `height`, `image_format`, `dedup`, `change_threshold_pct`, `cell_delta`, `fine_delta`, `max_gap`, `grid` `[cols, rows]`, `max_sheets`, `motion_mask` (`{"area_pct","box"}` or `null`), `board` (since 3.4.3; true when frames were chosen by the board rule below), `ink_raised` (since 3.5.0; true when faint writing was made darker on sheets and frames, never in the proxy), and the counts below |
 | `frames[]` | one per kept frame, in time order (below) |
 | `sheets[]` | `n`, `file`, `t_start`, `t_end`, `frames` `[first n, last n]`, `size` `[w, h]`, `transcript` `[first index, last index]` or `null` |
 | `transcript` | `available`; with captions also `segments`, `kind` (`manual`, `auto`, `file`), `lang`, `drawn_on_sheets`, `word_times`, and `not_drawn_reason` when the font could not draw them |
@@ -154,11 +154,19 @@ is not just a pointer, or when `max_gap` seconds have passed. Around that rule:
    whole range. What rests in a cell for 4 s is taken for the board's content; when it is gone
    again within 45 s it was the person standing still, unless a tenth of the picture came or went
    with it (a page turned, the camera moved). Empty board that comes into sight is no writing.
+   Since 3.5.0 a cell also counts as changed when its *ink* does: the difference between a pixel and
+   its surroundings (3 x 3 against 13 x 13 pixels, four times raised, one pixel of play), because a
+   marker line filmed from afar is only 4 to 10 of 255 darker than the board. Such a change without a
+   change in colour counts only where somebody was in front of the cell in the last 12 s, and
+   never in cells that tremble all the time. New writing must have more strokes than there were.
    So a small mark wiped off within 45 s is not kept either; the proxy shows it. A frame is kept for each piece of new writing (when the writer pauses for 3 s),
    taken at the second, before the next piece, at which the new writing and the board are least
    covered; a second or third one when a part stays hidden. `t` can therefore be some seconds
    after the writing; the frame before it ends (`until`) where the writing began. `changed_box`
    surrounds the new writing or the new page, `score` is its share of the picture, the pointer is not followed.
+   When the new strokes on a light board are, by their median, less than 16 of 255 darker than it,
+   the writing is faint: lines are made four times darker on sheets and frames (`ink_raised`;
+   `--no-raise-ink` turns that off), and the readers do the same with pictures from the proxy.
    With nothing new a frame is kept every 4 x `max_gap`. Over the budget, the frame goes first
    whose writing the other kept frames show too.
    Filmed lectures in which the camera follows the speaker all the time do not qualify.

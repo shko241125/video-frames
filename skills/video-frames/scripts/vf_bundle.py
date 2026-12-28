@@ -46,7 +46,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ytframes import (AUDIO_NAMES, MAX_SHEET_EDGE, PROXY_NAME, SCHEMA, TEXT_SIZE, YtFramesError, _font,  # noqa: E402
-                      assign_captions, build_sheet, caption_text, fmt_ts, font_covers, frame_label, parse_ts, save_image, set_font)
+                      assign_captions, build_sheet, caption_text, fmt_ts, font_covers, frame_label, parse_ts, save_image, raise_ink, set_font)
 
 READABLE = ("video-frames/1", "video-frames/2", "video-frames/3")
 
@@ -1233,9 +1233,10 @@ def _tick_label(manifest: dict, tick: int) -> str:
     return label
 
 
-def proxy_frames(proxy: Path, first: int, last: int, outdir: Path) -> list:
+def proxy_frames(proxy: Path, first: int, last: int, outdir: Path, manifest=None) -> list:
     """Decode proxy frames first..last (inclusive, one per tick) into outdir. Frame
-    numbers, not timestamps, select them, so the result is exact."""
+    numbers, not timestamps, select them, so the result is exact. The proxy holds the pictures as
+    filmed; given the manifest of a faint board, its strokes are raised as on the kept frames."""
     outdir.mkdir(parents=True, exist_ok=True)
     cmd = [shutil.which("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
            "-f", "mov", "-protocol_whitelist", "file", "-i", str(proxy), "-an", "-sn",
@@ -1246,6 +1247,12 @@ def proxy_frames(proxy: Path, first: int, last: int, outdir: Path) -> list:
     if proc.returncode != 0 or len(files) != last - first + 1:
         tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
         raise YtFramesError("could not read the proxy video" + (":\n  " + "\n  ".join(tail) if tail else ""))
+    if manifest and manifest["sampling"].get("ink_raised"):
+        from PIL import Image
+        for path in files:
+            with Image.open(path) as im:
+                raised = raise_ink(im)
+            raised.save(path, quality=92)
     return files
 
 
@@ -1260,7 +1267,7 @@ def cmd_still(args) -> int:
     tick = _tick_of(manifest, t, ticks)
     out = Path(args.out) if args.out else bundle / f"still_{tick:06d}.jpg"
     with tempfile.TemporaryDirectory(prefix="vf_still_") as tmp:
-        shot = proxy_frames(proxy, tick, tick, Path(tmp))[0]
+        shot = proxy_frames(proxy, tick, tick, Path(tmp), None if args.original else manifest)[0]
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(shot, out)
     fr = frame_at(manifest, _tick_time(manifest, tick))
@@ -1315,7 +1322,7 @@ def cmd_strip(args) -> int:
     box = parse_box(args.box) if args.box else None
     out = Path(args.out) if args.out else bundle / f"strip_{first:06d}_{last:06d}{'_part' if box else ''}.jpg"
     with tempfile.TemporaryDirectory(prefix="vf_strip_") as tmp:
-        files = proxy_frames(proxy, first, last, Path(tmp))
+        files = proxy_frames(proxy, first, last, Path(tmp), None if args.original else manifest)
         tiles = []
         for pos, tick in enumerate(wanted):
             t = _tick_time(manifest, tick)
@@ -1359,7 +1366,7 @@ def screen_at(bundle: Path, manifest: dict, t: float, out: Path) -> bool:
                 proxy, ticks = _proxy(bundle, manifest)
                 tmp = tempfile.TemporaryDirectory(prefix="vf_screen_")
                 tick = _tick_of(manifest, t, ticks)
-                source = proxy_frames(proxy, tick, tick, Path(tmp.name))[0]
+                source = proxy_frames(proxy, tick, tick, Path(tmp.name), manifest)[0]
             except YtFramesError:
                 source = sharp
         if source is None:
@@ -1396,7 +1403,7 @@ def cmd_clip(args) -> int:
         try:                                             # all proxy seconds at once: one ffmpeg run, not hundreds
             proxy, ticks = _proxy(bundle, manifest)
             base = _tick_of(manifest, start, ticks)
-            seconds = proxy_frames(proxy, base, _tick_of(manifest, end, ticks), Path(tmp) / "proxy")
+            seconds = proxy_frames(proxy, base, _tick_of(manifest, end, ticks), Path(tmp) / "proxy", manifest)
         except YtFramesError:
             pass
         # the size of the sharp frames, also when the clip opens on a small proxy picture
@@ -1529,11 +1536,13 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--caption-lines", type=int, default=3)
     a.add_argument("--font", default=None)
     a.add_argument("-o", "--out", default=None)
+    a.add_argument("--original", action="store_true", help="as filmed, also where the bundle raises a faint board's strokes")
     a.set_defaults(func=cmd_strip)
     a = sub.add_parser("still", help="one exact sampled second, from the proxy video")
     a.add_argument("dir")
     a.add_argument("time")
     a.add_argument("-o", "--out", default=None)
+    a.add_argument("--original", action="store_true", help="as filmed, also where the bundle raises a faint board's strokes")
     a.set_defaults(func=cmd_still)
     a = sub.add_parser("crop", help="enlarge the changed region (or --box) of one kept frame")
     a.add_argument("dir")

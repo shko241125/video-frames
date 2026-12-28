@@ -291,7 +291,7 @@ def cmd_point(args) -> int:
             if proxy:
                 tick = _tick_of(manifest, m["at"]["tick"] if m["at"] else m["t"] + 0.7, ticks)
                 if tick not in files:
-                    files[tick] = proxy_frames(proxy, tick, tick, Path(tmp) / f"t{tick}")[0]
+                    files[tick] = proxy_frames(proxy, tick, tick, Path(tmp) / f"t{tick}", manifest)[0]
                 shot = files[tick]
             box = view_box(m["at"]) if m["at"] and m["at"]["moved"] else (0, 0, 1, 1)
             image, source = sharpest(bundle, manifest, m["t"], shot, box)
