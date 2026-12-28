@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+.env.*
+# release archives: built from this folder, see dev/README.md
+*.zip
+*.plugin
+# bundles and media made from videos belong to the videos' owners
+ytframes_out/
+*_vf*/
+*.apkg
+*.mp4
+*.mkv
+*.webm
+*.opus
+*.wav
+*.pkl

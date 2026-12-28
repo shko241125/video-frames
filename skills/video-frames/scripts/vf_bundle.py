@@ -1,0 +1,961 @@
+#!/usr/bin/env python3
+"""vf_bundle - open and query a video-frames bundle made by ytframes.
+
+    vf_bundle.py open PART.zip [PART2.zip ...] --dest NEW_DIR
+    vf_bundle.py plan DIR [--sheet N]
+    vf_bundle.py at DIR TIME [--window 15]
+    vf_bundle.py find DIR "words" [--max 20]
+    vf_bundle.py frames DIR START END
+    vf_bundle.py zoom DIR START END [--cols 2] [--max 6] [-o OUT.jpg]
+    vf_bundle.py strip DIR START END [--cols 4] [--max 16] [-o OUT.jpg]
+    vf_bundle.py still DIR TIME [-o OUT.jpg]
+    vf_bundle.py crop DIR FRAME [--box x0,y0,x1,y1] [-o OUT.jpg]
+    vf_bundle.py transcribe DIR [--terms FILE] [--lang ko] [--start T --end T]
+    vf_bundle.py words DIR START END
+
+zoom shows kept frames larger. strip and still read the proxy video, which holds
+every sampled second, so they also show moments between kept frames. crop
+enlarges the part of a frame that changed. transcribe turns the bundle's sound
+into text with word times, using the terms you read on screen as hints; words
+lists each word of a span next to the frame it was spoken over.
+
+A bundle comes from someone else's machine, so `open` treats it as untrusted:
+only the expected file names are extracted, sizes are capped while reading, and
+every file is checked against the manifest's SHA-256 before it is used. The
+proxy and the sound are only handed to ffmpeg after their file type is confirmed,
+and ffmpeg is told to read local files only.
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ytframes import (AUDIO_NAMES, MAX_SHEET_EDGE, PROXY_NAME, SCHEMA, TEXT_SIZE, YtFramesError, _font,  # noqa: E402
+                      assign_captions, build_sheet, caption_text, fmt_ts, font_covers, frame_label, parse_ts, save_image, set_font)
+
+READABLE = ("video-frames/1", "video-frames/2", "video-frames/3")
+
+ALLOWED = [
+    re.compile(r"^manifest\.json$"),
+    re.compile(r"^README\.txt$"),
+    re.compile(r"^transcript\.(json|txt)$"),
+    re.compile(r"^captions_by_frame\.txt$"),
+    re.compile(r"^sheets/sheet_\d{3,6}\.(jpg|webp)$"),
+    re.compile(r"^frames/f_\d{6,9}\.(jpg|webp)$"),
+    re.compile(r"^proxy\.mp4$"),
+    re.compile(r"^audio\.(opus|m4a)$"),
+]
+ASR_NAME = "asr.json"            # written by `transcribe`; never accepted from an archive
+ASR_TEXT = "asr_by_frame.txt"
+ASR_MODEL = "large-v3-turbo"
+UNSURE = 0.4                     # words the recognizer gave a lower probability get a "(?)"
+MAX_FILE_BYTES = 60 * 1024 * 1024
+MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+MAX_MEMBERS = 60000
+
+
+def _allowed(name: str) -> bool:
+    return any(p.match(name) for p in ALLOWED)
+
+
+def _check_member(info: zipfile.ZipInfo) -> str:
+    name = info.filename
+    if info.is_dir():
+        return ""
+    mode = info.external_attr >> 16
+    if mode and stat.S_ISLNK(mode):
+        raise YtFramesError(f"refusing a symbolic link in the archive: {name!r}")
+    if name.startswith(("/", "\\")) or "\\" in name or ":" in name or ".." in name.split("/"):
+        raise YtFramesError(f"refusing an unsafe path in the archive: {name!r}")
+    if not _allowed(name):
+        raise YtFramesError(f"unexpected file in the archive: {name!r} (not part of a video-frames bundle)")
+    return name
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def extract(zips: list, dest: Path) -> list:
+    """Extract the allowed members of every part into dest. Returns the names written."""
+    if dest.exists() and any(dest.iterdir()):
+        raise YtFramesError(f"{dest} is not empty; give a new folder so nothing is mixed in")
+    dest.mkdir(parents=True, exist_ok=True)
+    written, total = [], 0
+    for zip_path in zips:
+        if not Path(zip_path).is_file():
+            raise YtFramesError(f"file not found: {zip_path}")
+        try:
+            zf = zipfile.ZipFile(zip_path)
+        except zipfile.BadZipFile:
+            raise YtFramesError(f"{zip_path} is not a zip file") from None
+        with zf:
+            members = zf.infolist()
+            if len(members) > MAX_MEMBERS:
+                raise YtFramesError(f"{zip_path} has too many entries to be a bundle")
+            for info in members:
+                name = _check_member(info)
+                if not name:
+                    continue
+                target = dest / name
+                if target.exists():
+                    if name == "manifest.json":
+                        raise YtFramesError("two parts contain a manifest; they are from different bundles")
+                    raise YtFramesError(f"{name} appears in more than one part")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                size = 0
+                with zf.open(info) as src, open(target, "wb") as out:
+                    while True:
+                        chunk = src.read(1 << 20)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        total += len(chunk)
+                        if size > MAX_FILE_BYTES or total > MAX_TOTAL_BYTES:
+                            out.close()
+                            target.unlink(missing_ok=True)
+                            raise YtFramesError(f"{name} expands past the size limit; refusing the archive")
+                        out.write(chunk)
+                written.append(name)
+    return written
+
+
+def load(bundle: Path) -> dict:
+    path = bundle / "manifest.json"
+    if not path.is_file():
+        raise YtFramesError(f"{bundle} has no manifest.json. Is part 1 of the bundle missing?")
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise YtFramesError("manifest.json is not valid JSON") from None
+    if not isinstance(manifest, dict) or manifest.get("schema") not in READABLE:
+        found = manifest.get("schema") if isinstance(manifest, dict) else None
+        raise YtFramesError(f"unsupported bundle schema {found!r}; this tool reads {' and '.join(READABLE)} "
+                            f"(it writes {SCHEMA})")
+    for key in ("frames", "sheets", "files", "sampling", "source", "transcript"):
+        if key not in manifest:
+            raise YtFramesError(f"manifest.json is missing '{key}'")
+    for fr in manifest["frames"]:
+        if fr.get("file") and not _allowed(fr["file"]):
+            raise YtFramesError(f"manifest names an unexpected frame path: {fr['file']!r}")
+    for sh in manifest["sheets"]:
+        if not _allowed(sh["file"]):
+            raise YtFramesError(f"manifest names an unexpected sheet path: {sh['file']!r}")
+    asr = bundle / ASR_NAME
+    if asr.is_file():
+        use_asr(manifest, json.loads(asr.read_text(encoding="utf-8")))
+    return manifest
+
+
+def use_asr(manifest: dict, asr: dict) -> None:
+    """Make our own transcription the captions of this bundle, in memory only: the
+    bundle's files stay as they came, and every command then reads the new words."""
+    segments = asr["segments"]
+    # A frame time is only known to one sample, so a line that starts just before a
+    # change of picture belongs to the new picture.
+    assign_captions(manifest["frames"], [{"t": s["t"] + 0.25} for s in segments])
+    for sh in manifest["sheets"]:
+        spans = [f["captions"] for f in manifest["frames"] if f.get("sheet") == sh["n"] and f["captions"]]
+        sh["transcript"] = [spans[0][0], spans[-1][1]] if spans else None
+    before = manifest["transcript"]
+    manifest["transcript"] = {"available": bool(segments), "segments": len(segments), "kind": "asr",
+                              "lang": asr.get("lang"), "model": asr.get("model"), "word_times": True,
+                              "drawn_on_sheets": before.get("drawn_on_sheets", False),
+                              "replaces": before.get("kind") if before.get("available") else None}
+
+
+def verify(bundle: Path, manifest: dict) -> dict:
+    """Compare files on disk with the manifest. Returns {'ok', 'missing', 'bad', 'extra'}."""
+    from PIL import Image
+    ok, missing, bad = [], [], []
+    for name, meta in manifest["files"].items():
+        if not _allowed(name):
+            raise YtFramesError(f"manifest lists an unexpected file: {name!r}")
+        path = bundle / name
+        if not path.is_file():
+            missing.append(name)
+        elif path.stat().st_size != meta.get("bytes") or _sha256(path) != meta.get("sha256"):
+            bad.append(name)
+        else:
+            if name.endswith((".jpg", ".webp")):
+                try:
+                    with Image.open(path) as im:
+                        im.verify()
+                except Exception:
+                    bad.append(name)
+                    continue
+            elif name == PROXY_NAME and not _is_mp4(path):
+                bad.append(name)
+                continue
+            elif name in AUDIO_NAMES and not _is_audio(path):
+                bad.append(name)
+                continue
+            ok.append(name)
+    on_disk = {p.relative_to(bundle).as_posix() for p in bundle.rglob("*") if p.is_file()}
+    extra = sorted(on_disk - set(manifest["files"]) - {"manifest.json"})
+    return {"ok": ok, "missing": missing, "bad": bad, "extra": extra}
+
+
+def _is_mp4(path: Path) -> bool:
+    """An MP4 file starts with a box whose type, at bytes 4-8, is 'ftyp'. A text
+    playlist or script renamed to .mp4 does not, and is never given to ffmpeg."""
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(12)[4:8] == b"ftyp"
+    except OSError:
+        return False
+
+
+def _is_audio(path: Path) -> bool:
+    if path.suffix == ".m4a":
+        return _is_mp4(path)
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(4) == b"OggS"
+    except OSError:
+        return False
+
+
+def _segments(bundle: Path, manifest: dict) -> list:
+    tr = manifest.get("transcript") or {}
+    if tr.get("kind") == "asr":
+        return json.loads((bundle / ASR_NAME).read_text(encoding="utf-8"))["segments"]
+    path = bundle / "transcript.json"
+    if not tr.get("available") or not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        raise YtFramesError("transcript.json is not valid JSON") from None
+    return [s for s in data if isinstance(s, dict) and "t" in s and "text" in s]
+
+
+def frame_at(manifest: dict, t: float) -> dict:
+    """The kept frame on screen at time t (the last one at or before t)."""
+    frames = manifest["frames"]
+    times = [f["t"] for f in frames]
+    i = bisect.bisect_right(times, t + 1e-6) - 1
+    return frames[max(0, i)]
+
+
+def print_plan(bundle: Path, manifest: dict, report=None, sheet_no=None) -> None:
+    src, smp, tr = manifest["source"], manifest["sampling"], manifest["transcript"]
+    segments = _segments(bundle, manifest)
+    if sheet_no is not None:
+        sheets = [s for s in manifest["sheets"] if s["n"] == sheet_no]
+        if not sheets:
+            raise YtFramesError(f"there is no sheet {sheet_no}; the bundle has {len(manifest['sheets'])}")
+        sh = sheets[0]
+        print(f"sheet {sh['n']}: {bundle / sh['file']}")
+        print(f"covers {fmt_ts(sh['t_start'])} - {fmt_ts(sh['t_end'])}, frames #{sh['frames'][0]}-#{sh['frames'][1]}")
+        if not segments:
+            print("no captions in this bundle: only what is shown on screen is known")
+        chapter = None
+        for fr in manifest["frames"]:
+            if fr.get("sheet") == sh["n"]:
+                skipped = fr.get("skipped_changes") or 0
+                held = (f"then {skipped} change(s) not shown before {fmt_ts(fr['until'])}" if skipped
+                        else f"on screen until {fmt_ts(fr['until'])}")
+                if fr.get("chapter") is not None and fr["chapter"] != chapter:
+                    chapter = fr["chapter"]
+                    print(f"  -- chapter {chapter + 1}: {src['chapters'][chapter]['title']} --")
+                print(f"  tile {fr['tile']}: #{fr['n']:03d} at {fmt_ts(fr['t'])}, {held}  ({fr['reason']})")
+                if segments:
+                    span = fr.get("captions")
+                    if not span:
+                        print("      (no speech while this frame was on screen)")
+                    else:
+                        for seg in segments[span[0]:span[1] + 1]:
+                            print(f"      [{fmt_ts(seg['t'])}] {seg['text']}")
+        return
+
+    print("VIDEO")
+    print(f"  title:    {src.get('title')}")
+    print(f"  channel:  {src.get('channel')}")
+    print(f"  url:      {src.get('url')}")
+    print(f"  duration: {fmt_ts(src['duration']) if src.get('duration') else 'unknown'}")
+    if src.get("chapters"):
+        print("  chapters: " + " | ".join(f"{fmt_ts(c['t'])} {c['title']}" for c in src["chapters"]))
+    print("CAPTURE")
+    print(f"  range {fmt_ts(smp['start'])} - {fmt_ts(smp['end'])} at {smp['fps']:g} frame(s) per second")
+    left_out = [f"{smp['dropped_similar']} unchanged"]
+    left_out += [f"{smp[key]} {word}" for key, word in (("dropped_blank", "blank"), ("dropped_transition", "mid-transition"))
+                 if smp.get(key)]
+    left_out.append(f"{smp['dropped_budget']} left out for the sheet budget")
+    print(f"  {smp['sampled']} sampled, {smp['kept']} kept ({', '.join(left_out)})")
+    print("  a kept frame stands for the screen from its time until the next kept frame's time")
+    if any(fr.get("changed_box") for fr in manifest["frames"]):
+        print("  pink corner brackets on a tile mark what changed since the tile before (crop DIR N enlarges it)")
+    proxy = manifest.get("proxy") or {}
+    if proxy.get("available"):
+        here = "" if (bundle / PROXY_NAME).is_file() else "  [MISSING: its zip part was not provided]"
+        print(f"PROXY  every sampled second is in {bundle / PROXY_NAME} ({proxy.get('height')}p){here}")
+        print("  strip DIR START END shows a span second by second; still DIR TIME gives one exact second")
+    else:
+        print("PROXY  none" + (f": {proxy['reason']}" if proxy.get("reason") else " (bundle made by an older ytframes)")
+              + ". Only the kept frames can be viewed.")
+    audio = manifest.get("audio") or {}
+    if audio.get("available"):
+        here = "" if (bundle / audio["file"]).is_file() else "  [MISSING: its zip part was not provided]"
+        print(f"SOUND  {fmt_ts(audio['duration'])} of speech audio in {bundle / audio['file']}{here}")
+        if tr.get("kind") != "asr":
+            print("  transcribe DIR --terms FILE turns it into text (read the sheets first and list the terms on screen)")
+    elif audio.get("reason"):
+        print(f"SOUND  none: {audio['reason']}")
+    if tr.get("kind") == "asr":
+        print(f"CAPTIONS  {tr['segments']} lines, transcribed here with {tr.get('model')}, lang={tr.get('lang')}")
+        print(f"  grouped by frame: {bundle / ASR_TEXT}   words DIR START END lists single words with their times")
+        print("  a word marked (?) was heard with low confidence; machine transcription can also be wrong without a mark")
+        if tr.get("replaces"):
+            print(f"  used instead of the video's own {tr['replaces']} captions, which are still in transcript.txt")
+        if tr.get("drawn_on_sheets"):
+            print("  the strips drawn under the tiles still show the video's own captions")
+    elif tr.get("available"):
+        print(f"CAPTIONS  {tr['segments']} lines, kind={tr.get('kind')}, lang={tr.get('lang')}")
+        print(f"  grouped by frame: {bundle / 'captions_by_frame.txt'}   in time order: {bundle / 'transcript.txt'}")
+        if tr.get("drawn_on_sheets"):
+            print("  each tile also shows its caption under the picture; long ones are cut there, the files are complete")
+        else:
+            print("  captions are NOT drawn on the sheets; read them from the files above")
+        if tr.get("kind") == "auto":
+            print("  automatic captions: expect misheard names, symbols and numbers; check them against the screen")
+    else:
+        print("CAPTIONS  none" + (" yet: transcribe the sound to learn what was said" if audio.get("available") else
+                                  ": there is no record of what was said, only of what was shown"))
+    for note in manifest.get("notes") or []:
+        print(f"NOTE  {note}")
+    if report is not None:
+        print(f"FILES  {len(report['ok'])} verified, {len(report['missing'])} missing, {len(report['bad'])} damaged")
+        missing_sheets = [m for m in report["missing"] if m.startswith("sheets/")]
+        missing_frames = [m for m in report["missing"] if m.startswith("frames/")]
+        if missing_sheets:
+            print(f"  MISSING SHEETS ({len(missing_sheets)}): a zip part was not provided. Ask for the remaining parts: "
+                  + ", ".join(sorted({manifest['files'][m]['part'] for m in missing_sheets})))
+        if missing_frames:
+            print(f"  {len(missing_frames)} full-size frames are not here (parts: "
+                  + ", ".join(sorted({manifest['files'][m]['part'] for m in missing_frames}))
+                  + "). Sheets still work; 'at' and 'zoom' need those parts.")
+        for name in report["bad"]:
+            print(f"  DAMAGED: {name}")
+        if report["extra"]:
+            print(f"  ignored files not in the manifest: {', '.join(report['extra'][:5])}")
+    print("SHEETS  read these in order, each with its captions (plan DIR --sheet N)")
+    for sh in manifest["sheets"]:
+        present = "" if (bundle / sh["file"]).is_file() else "  [MISSING]"
+        cap = sh.get("transcript")
+        cap_note = f", caption lines {cap[0]}-{cap[1]}" if cap else ""
+        print(f"  {sh['n']:>3}  {fmt_ts(sh['t_start']):>8} - {fmt_ts(sh['t_end']):<8} {bundle / sh['file']}{cap_note}{present}")
+
+
+def cmd_open(args) -> int:
+    dest = Path(args.dest)
+    written = extract(args.zips, dest)
+    manifest = load(dest)
+    report = verify(dest, manifest)
+    print(f"extracted {len(written)} files into {dest}")
+    print_plan(dest, manifest, report)
+    return 1 if report["bad"] else 0
+
+
+def cmd_plan(args) -> int:
+    bundle = Path(args.dir)
+    print_plan(bundle, load(bundle), sheet_no=args.sheet)
+    return 0
+
+
+def cmd_at(args) -> int:
+    bundle = Path(args.dir)
+    manifest = load(bundle)
+    t = parse_ts(args.time)
+    smp = manifest["sampling"]
+    if t < smp["start"] - 1e-6 or t > smp["end"] + 1e-6:
+        raise YtFramesError(f"{fmt_ts(t)} is outside the captured range {fmt_ts(smp['start'])} - {fmt_ts(smp['end'])}")
+    fr = frame_at(manifest, t)
+    skipped = fr.get("skipped_changes") or 0
+    if skipped:
+        print(f"at {fmt_ts(t)} the nearest earlier kept frame is #{fr['n']:03d} (sampled at {fmt_ts(fr['t'])}). "
+              f"CAUTION: {skipped} changed sample(s) between {fmt_ts(fr['t'])} and {fmt_ts(fr['until'])} were left out "
+              "for the sheet budget, so the screen at that moment may differ from this frame."
+              + _proxy_hint(manifest, f" Run: still DIR {fmt_ts(t)}"))
+    else:
+        print(f"at {fmt_ts(t)} the screen shows frame #{fr['n']:03d} "
+              f"(sampled at {fmt_ts(fr['t'])}, unchanged at the {smp['fps']:g} Hz sampling until {fmt_ts(fr['until'])})")
+        if t > fr["until"] + 1e-6:
+            print(f"note: the screen was blank or in transition from {fmt_ts(fr['until'])} until the next kept frame"
+                  + _proxy_hint(manifest, f"; still DIR {fmt_ts(t)} shows that second"))
+    full = bundle / fr["file"] if fr.get("file") else None
+    if full and full.is_file():
+        print(f"full frame: {full}")
+    else:
+        print("full frame: not in this folder")
+    sh = next(s for s in manifest["sheets"] if s["n"] == fr["sheet"])
+    print(f"on sheet {fr['sheet']} tile {fr['tile']}: {bundle / sh['file']}  box(x,y,w,h)={fr['box']}")
+    segments = _segments(bundle, manifest)
+    if segments:
+        said = caption_text(fr, segments)
+        print(f"said while this frame was on screen: {said if said else '(no speech)'}")
+    near = [s for s in segments if t - args.window <= s["t"] <= t + args.window]
+    print(f"captions within {args.window:g}s:" if near else f"captions within {args.window:g}s: none")
+    for seg in near:
+        print(f"  [{fmt_ts(seg['t'])}] {seg['text']}")
+    return 0
+
+
+def cmd_find(args) -> int:
+    bundle = Path(args.dir)
+    manifest = load(bundle)
+    segments = _segments(bundle, manifest)
+    if not segments:
+        print("this bundle has no captions to search")
+        return 0
+    words = [w.casefold() for w in args.query.split() if w]
+    hits = [s for s in segments if all(w in s["text"].casefold() for w in words)]
+    print(f"{len(hits)} caption line(s) contain {args.query!r}" + (f"; showing {args.max}" if len(hits) > args.max else ""))
+    for seg in hits[:args.max]:
+        # with word times, point at the word itself: a long line can start on an earlier frame
+        t = next((w[0] for w in seg.get("w") or [] if words and words[0] in w[1].casefold()), seg["t"])
+        fr = frame_at(manifest, t)
+        print(f"  [{fmt_ts(t)}] frame #{fr['n']:03d} sheet {fr['sheet']}: {seg['text']}")
+    return 0
+
+
+def read_terms(path: Path) -> list:
+    """One term per line or separated by commas; '#' starts a comment; duplicates dropped."""
+    if not path.is_file():
+        raise YtFramesError(f"terms file not found: {path}")
+    terms = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        for term in re.split(r"[,;\t]", line.split("#", 1)[0]):
+            term = " ".join(term.split())
+            if term and term.casefold() not in (t.casefold() for t in terms):
+                terms.append(term)
+    return terms
+
+
+def fit_terms(terms: list, count, limit: int):
+    """The leading terms whose joined text stays within limit tokens, and the rest.
+    The recognizer cuts a longer hint silently, in the middle of a term."""
+    used = len(terms)
+    while used and count(" " + ", ".join(terms[:used])) > limit:
+        used -= 1
+    return terms[:used], terms[used:]
+
+
+def decode_audio(path: Path, start: float, end):
+    """Sound samples as 16 kHz mono floats, decoded by ffmpeg with the format pinned."""
+    import numpy as np
+    cmd = [shutil.which("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error",
+           "-f", "ogg" if path.suffix == ".opus" else "mov", "-protocol_whitelist", "file,pipe"]
+    if start > 0:
+        cmd += ["-ss", f"{start:.3f}"]
+    cmd += ["-i", str(path), "-map", "0:a:0", "-vn"]
+    if end is not None:
+        cmd += ["-t", f"{end - start:.3f}"]
+    proc = subprocess.run(cmd + ["-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if proc.returncode != 0 or not proc.stdout:
+        tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise YtFramesError("could not decode the sound" + (":\n  " + "\n  ".join(tail) if tail else ""))
+    return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def snap_to_sound(segments: list, samples, rate: int = 16000) -> None:
+    """Correct words that the recognizer dated inside a pause, in place.
+
+    After a pause it often dates the first word of a sentence too early: somewhere
+    in the silence, or glued to the end of the sentence before. That would put the
+    sentence on the previous slide. Two repairs, both measured on the sound itself:
+    a first word more than 1 s away from the second one moves to the sound just
+    before the second; any word that starts in silence moves to where sound begins.
+    Where the background is never quiet (music under speech) only the first applies.
+
+    segments hold "w": [[start, word, ...], ...] and "ends": [end, ...], in seconds
+    within samples.
+    """
+    import numpy as np
+    hop = rate // 50                                     # 20 ms
+    count = len(samples) // hop
+    if count < 3:
+        return
+    level = np.sqrt((samples[:count * hop].reshape(count, hop) ** 2).mean(axis=1))
+    # Loudness is judged against the nearby speech (10 s), because speakers differ.
+    near = [np.percentile(level[max(0, i - 250):i + 250], 90) for i in range(0, count, 50)]
+    loud = level > 0.05 * np.repeat(near, 50)[:count]
+    # sound that lasts 60 ms, so a click does not count
+    solid = np.flatnonzero(loud[:-2] & loud[1:-1] & loud[2:])
+    # where sound begins after a real pause (0.3 s or more)
+    onsets = solid[np.flatnonzero(np.diff(solid) >= 18) + 1] * 0.02
+    for seg in segments:
+        words = seg["w"]
+        if len(words) > 1 and words[1][0] - seg["ends"][0] > 1.0:
+            inside = onsets[(onsets > words[0][0]) & (onsets < words[1][0])]
+            words[0][0] = round(float(inside[-1]) if len(inside) else words[1][0], 2)
+    after = float("inf")
+    for word in (w for seg in reversed(segments) for w in reversed(seg["w"])):
+        at = int(np.searchsorted(solid, int(word[0] / 0.02)))
+        if at < len(solid):
+            quiet_from = solid[at - 1] + 3 if at else 0
+            onset = float(solid[at]) * 0.02
+            if solid[at] - quiet_from >= 15 and onset - word[0] > 0.1:
+                word[0] = round(max(word[0], min(onset, after)), 2)
+        after = word[0]
+
+
+def asr_segment(seg) -> dict:
+    """One recognizer segment in transcript.json's shape."""
+    words = [[round(w.start, 2), w.word.strip(), round(w.probability, 2)]
+             for w in seg.words or [] if w.word.strip()]
+    text = "".join(w.word + ("(?)" if w.probability < UNSURE else "") for w in seg.words or []) or seg.text
+    return {"t": words[0][0] if words else round(seg.start, 2), "d": round(seg.end - seg.start, 2),
+            "text": " ".join(text.split()), "w": words,
+            "ends": [w.end for w in seg.words or [] if w.word.strip()]}
+
+
+def cmd_transcribe(args) -> int:
+    bundle = Path(args.dir)
+    if args.discard:
+        for name in (ASR_NAME, ASR_TEXT):
+            (bundle / name).unlink(missing_ok=True)
+        print("removed the transcription; the video's own captions are used again")
+        return 0
+    manifest = load(bundle)
+    audio = manifest.get("audio") or {}
+    if not audio.get("available"):
+        raise YtFramesError("this bundle has no sound (" + (audio.get("reason") or "it was made by an older ytframes")
+                            + "); make it again with the current ytframes.py")
+    if audio.get("file") not in AUDIO_NAMES:
+        raise YtFramesError("manifest names an unexpected audio file")
+    path = bundle / audio["file"]
+    if not path.is_file():
+        part = (manifest["files"].get(audio["file"]) or {}).get("part", "another zip part")
+        raise YtFramesError(f"{audio['file']} is not in this folder; it is in {part}. Open the bundle with that part too.")
+    if not _is_audio(path):
+        raise YtFramesError(f"{audio['file']} is not the audio file it claims to be; refusing to open it")
+    if not shutil.which("ffmpeg"):
+        raise YtFramesError("ffmpeg is needed to read the sound and was not found")
+    base = float(audio["start"])
+    partial = args.start is not None or args.end is not None
+    first = max(0.0, (args.start or base) - base)
+    last = None if args.end is None else args.end - base
+    if first >= audio["duration"] or (last is not None and last <= first):
+        raise YtFramesError(f"that span is outside the sound, which covers {fmt_ts(base)} - "
+                            f"{fmt_ts(base + audio['duration'])}")
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        raise YtFramesError("the faster-whisper package is needed: pip install faster-whisper") from None
+    terms = read_terms(Path(args.terms)) if args.terms else []
+    try:
+        model = WhisperModel(args.model, device="auto", compute_type="int8")
+    except Exception as exc:  # download and model errors come in many types
+        raise YtFramesError(f"could not load the speech model {args.model!r}. It is downloaded from huggingface.co "
+                            f"on first use. Details: {str(exc)[:300]}") from None
+    # the recognizer keeps max_length // 2 - 1 = 223 tokens of hint
+    terms, cut = fit_terms(terms, lambda text: len(model.hf_tokenizer.encode(text, add_special_tokens=False).ids), 220)
+    if cut:
+        print(f"note: the hint is full; {len(cut)} term(s) at the end were not used: {', '.join(cut[:8])}")
+    lang = args.lang or (manifest["source"].get("language") or "").split("-")[0] or None
+    samples = decode_audio(path, first, last)
+    print(f"transcribing {fmt_ts(len(samples) / 16000)} of sound with {args.model}, {len(terms)} hint term(s) ...",
+          flush=True)
+    try:
+        found, info = model.transcribe(samples, language=lang, hotwords=", ".join(terms) or None, beam_size=5,
+                                       word_timestamps=True, vad_filter=True, condition_on_previous_text=False)
+        segments, told = [], 0.0
+        for seg in found:
+            item = asr_segment(seg)
+            if item["text"]:
+                segments.append(item)
+            if seg.end - told >= 300:
+                told = seg.end
+                print(f"  ... {fmt_ts(base + first + told)}", flush=True)
+    except ValueError as exc:
+        raise YtFramesError(f"the recognizer refused the request: {str(exc)[:300]}") from None
+    snap_to_sound(segments, samples)
+    for seg in segments:                                 # from the decoded span's clock to the video's
+        for word in seg["w"]:
+            word[0] = round(word[0] + base + first, 2)
+        del seg["ends"]
+        end = seg["t"] + seg["d"] + base + first
+        seg["t"] = seg["w"][0][0] if seg["w"] else round(seg["t"] + base + first, 2)
+        seg["d"] = round(max(0.0, end - seg["t"]), 2)
+    segments.sort(key=lambda s: s["t"])
+    if not segments:
+        print("no speech was found in this span; nothing was saved")
+        return 0
+    unsure = sum(1 for s in segments for w in s["w"] if w[2] < UNSURE)
+    print(f"{len(segments)} lines, language {info.language}, {unsure} low-confidence word(s) marked (?)")
+    heard = "".join(s["text"] for s in segments).replace("(?)", "").replace(" ", "").casefold()
+    unheard = [t for t in terms if t.replace(" ", "").casefold() not in heard]
+    if unheard:
+        print(f"hint terms not found in the speech ({len(unheard)}): {', '.join(unheard[:20])}")
+    if partial:
+        for seg in segments:
+            print(f"  [{fmt_ts(seg['t'])}] {seg['text']}")
+        print("this was a trial of one span, so nothing was saved; run without --start/--end for the whole sound")
+        return 0
+    asr = {"model": args.model, "lang": info.language, "terms": terms, "segments": segments}
+    (bundle / ASR_NAME).write_text(json.dumps(asr, ensure_ascii=False), encoding="utf-8")
+    manifest = load(bundle)
+    lines = []
+    for sh in manifest["sheets"]:
+        lines.append(f"== sheet {sh['n']} ({fmt_ts(sh['t_start'])} - {fmt_ts(sh['t_end'])}) {sh['file']}")
+        for fr in manifest["frames"]:
+            if fr["sheet"] == sh["n"]:
+                more = f" (+{fr['skipped_changes']} changes not shown)" if fr.get("skipped_changes") else ""
+                lines.append(f"#{fr['n']:03d} {fmt_ts(fr['t'])}-{fmt_ts(fr['until'])}{more} | "
+                             + (caption_text(fr, segments) or "(no speech)"))
+        lines.append("")
+    (bundle / ASR_TEXT).write_text("\n".join(lines), encoding="utf-8")
+    print(f"saved. Read {bundle / ASR_TEXT}; at, find, frames, zoom, strip and plan now use these words")
+    return 0
+
+
+def cmd_words(args) -> int:
+    bundle = Path(args.dir)
+    manifest = load(bundle)
+    start, end = parse_ts(args.start), parse_ts(args.end)
+    if end < start:
+        raise YtFramesError("END must not be earlier than START")
+    segments = _segments(bundle, manifest)
+    if not any(s.get("w") for s in segments):
+        raise YtFramesError("the captions of this bundle have no word times"
+                            + ("; run transcribe first" if (manifest.get("audio") or {}).get("available") else ""))
+    words = [w for s in segments for w in s.get("w") or [] if start - 1e-6 <= w[0] <= end + 1e-6]
+    print(f"{len(words)} word(s) from {fmt_ts(start)} to {fmt_ts(end)}")
+    shown = None
+    for w in words:
+        fr = frame_at(manifest, w[0])
+        if fr["n"] != shown:
+            shown = fr["n"]
+            print(f" over frame #{shown:03d} (from {fmt_ts(fr['t'])}):")
+        unsure = "  (?)" if len(w) > 2 and w[2] < UNSURE else ""
+        print(f"  {fmt_ts(w[0])}.{int(w[0] * 10 + 1e-6) % 10}  {w[1]}{unsure}")
+    return 0
+
+
+def _range(manifest: dict, start_text: str, end_text: str):
+    start, end = parse_ts(start_text), parse_ts(end_text)
+    if end < start:
+        raise YtFramesError("END must not be earlier than START")
+    first = frame_at(manifest, start)
+    chosen = [f for f in manifest["frames"] if f["n"] >= first["n"] and f["t"] <= end + 1e-6]
+    return start, end, chosen or [first]
+
+
+def cmd_frames(args) -> int:
+    bundle = Path(args.dir)
+    manifest = load(bundle)
+    start, end, chosen = _range(manifest, args.start, args.end)
+    print(f"{len(chosen)} kept frame(s) cover {fmt_ts(start)} - {fmt_ts(end)}")
+    for fr in chosen:
+        path = bundle / fr["file"] if fr.get("file") else None
+        where = str(path) if path and path.is_file() else "(full frame not in this folder)"
+        more = f"  (+{fr['skipped_changes']} changes not shown)" if fr.get("skipped_changes") else ""
+        print(f"  #{fr['n']:03d}  {fmt_ts(fr['t'])} - {fmt_ts(fr['until'])}{more}  sheet {fr['sheet']} tile {fr['tile']}  {where}")
+    return 0
+
+
+def cmd_zoom(args) -> int:
+    bundle = Path(args.dir)
+    manifest = load(bundle)
+    start, end, chosen = _range(manifest, args.start, args.end)
+    have = [f for f in chosen if f.get("file") and (bundle / f["file"]).is_file()]
+    if not have:
+        raise YtFramesError("the full-size frames for that range are not in this folder; "
+                            "open the bundle with all of its parts, or read the sheet instead")
+    skipped = len(have) - args.max
+    if skipped > 0:
+        step = (len(have) - 1) / (args.max - 1) if args.max > 1 else 0
+        have = [have[round(i * step)] for i in range(args.max)]
+    cols = max(1, min(args.cols, len(have)))
+    rows = -(-len(have) // cols)
+    out = Path(args.out) if args.out else bundle / f"zoom_{int(start):06d}_{int(end):06d}.jpg"
+    step_s = 1.0 / manifest["sampling"]["fps"]
+    segments = _segments(bundle, manifest)
+    tiles = [{"path": bundle / f["file"],
+              "label": frame_label(f["n"], f["t"], f["until"], step_s, f.get("skipped_changes") or 0),
+              "text": caption_text(f, segments)} for f in have]
+    set_font(args.font)
+    text_lines = 0
+    if segments and args.caption_lines > 0 and font_covers(_font(TEXT_SIZE), "".join(t["text"] for t in tiles)):
+        text_lines = args.caption_lines
+    header = f"zoom {fmt_ts(start)} - {fmt_ts(end)} | {len(have)} frames"
+    size, _, _ = build_sheet(tiles, cols, rows, header, out, quality=88, text_lines=text_lines)
+    print(f"zoom sheet: {out}  ({size[0]}x{size[1]}, {len(have)} frames)")
+    if skipped > 0:
+        print(f"note: {len(chosen)} frames fall in the range; {args.max} evenly spaced ones are shown. "
+              "Narrow the range or raise --max to see the rest.")
+    return 0
+
+
+def _proxy_hint(manifest: dict, text: str) -> str:
+    return text if (manifest.get("proxy") or {}).get("available") else ""
+
+
+def _proxy(bundle: Path, manifest: dict):
+    """(path, ticks) of a proxy that is safe to open, or an explanation of why there is none."""
+    proxy = manifest.get("proxy") or {}
+    if not proxy.get("available"):
+        why = proxy.get("reason") or "it was made by an older ytframes"
+        raise YtFramesError(f"this bundle has no proxy video ({why}); only kept frames can be shown: use zoom")
+    path = bundle / PROXY_NAME
+    if not path.is_file():
+        part = (manifest["files"].get(PROXY_NAME) or {}).get("part", "another zip part")
+        raise YtFramesError(f"{PROXY_NAME} is not in this folder; it is in {part}. Open the bundle with that part too.")
+    if not _is_mp4(path):
+        raise YtFramesError(f"{PROXY_NAME} is not an MP4 file; refusing to open it")
+    if not shutil.which("ffmpeg"):
+        raise YtFramesError("ffmpeg is needed to read the proxy video and was not found; use zoom for kept frames")
+    return path, int(proxy["ticks"])
+
+
+def _tick_of(manifest: dict, t: float, ticks: int) -> int:
+    smp = manifest["sampling"]
+    return max(0, min(ticks - 1, int((t - smp["start"]) * smp["fps"] + 1e-6)))
+
+
+def _tick_time(manifest: dict, tick: int) -> float:
+    smp = manifest["sampling"]
+    return smp["start"] + tick / smp["fps"]
+
+
+def _tick_label(manifest: dict, tick: int) -> str:
+    t = _tick_time(manifest, tick)
+    label = fmt_ts(t)
+    if manifest["sampling"]["fps"] > 1:
+        label += f".{int(round((t % 1) * 100)):02d}"
+    return label
+
+
+def proxy_frames(proxy: Path, first: int, last: int, outdir: Path) -> list:
+    """Decode proxy frames first..last (inclusive, one per tick) into outdir. Frame
+    numbers, not timestamps, select them, so the result is exact."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    cmd = [shutil.which("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+           "-f", "mov", "-protocol_whitelist", "file", "-i", str(proxy), "-an", "-sn",
+           "-vf", f"select='between(n\\,{first}\\,{last})',setpts=N/(FRAME_RATE*TB)",
+           "-frames:v", str(last - first + 1), "-q:v", "2", "-start_number", str(first), str(outdir / "%06d.jpg")]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    files = sorted(outdir.glob("*.jpg"))
+    if proc.returncode != 0 or len(files) != last - first + 1:
+        tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise YtFramesError("could not read the proxy video" + (":\n  " + "\n  ".join(tail) if tail else ""))
+    return files
+
+
+def cmd_still(args) -> int:
+    bundle = Path(args.dir)
+    manifest = load(bundle)
+    proxy, ticks = _proxy(bundle, manifest)
+    t = parse_ts(args.time)
+    smp = manifest["sampling"]
+    if t < smp["start"] - 1e-6 or t > smp["end"] + 1e-6:
+        raise YtFramesError(f"{fmt_ts(t)} is outside the captured range {fmt_ts(smp['start'])} - {fmt_ts(smp['end'])}")
+    tick = _tick_of(manifest, t, ticks)
+    out = Path(args.out) if args.out else bundle / f"still_{tick:06d}.jpg"
+    with tempfile.TemporaryDirectory(prefix="vf_still_") as tmp:
+        shot = proxy_frames(proxy, tick, tick, Path(tmp))[0]
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(shot, out)
+    fr = frame_at(manifest, _tick_time(manifest, tick))
+    print(f"still at {_tick_label(manifest, tick)} (tick {tick}, proxy quality): {out}")
+    if fr["tick"] == tick and fr.get("file") and (bundle / fr["file"]).is_file():
+        print(f"this second is kept frame #{fr['n']:03d}; the sharper full frame is {bundle / fr['file']}")
+    else:
+        print(f"nearest earlier kept frame: #{fr['n']:03d} at {fmt_ts(fr['t'])} (sheet {fr['sheet']} tile {fr['tile']})")
+    return 0
+
+
+def cmd_strip(args) -> int:
+    bundle = Path(args.dir)
+    manifest = load(bundle)
+    proxy, ticks = _proxy(bundle, manifest)
+    start, end = parse_ts(args.start), parse_ts(args.end)
+    if end < start:
+        raise YtFramesError("END must not be earlier than START")
+    smp = manifest["sampling"]
+    if start > smp["end"] + 1e-6 or end < smp["start"] - 1e-6:
+        raise YtFramesError(f"that span is outside the captured range {fmt_ts(smp['start'])} - {fmt_ts(smp['end'])}")
+    first, last = _tick_of(manifest, start, ticks), _tick_of(manifest, end, ticks)
+    wanted = list(range(first, last + 1))
+    thinned = len(wanted) > args.max
+    if thinned:
+        step = (len(wanted) - 1) / (args.max - 1) if args.max > 1 else 0
+        wanted = sorted({wanted[round(i * step)] for i in range(args.max)})
+    kept_by_tick = {fr["tick"]: fr for fr in manifest["frames"]}
+    segments = _segments(bundle, manifest)
+    tick_len = 1.0 / smp["fps"]
+    out = Path(args.out) if args.out else bundle / f"strip_{first:06d}_{last:06d}.jpg"
+    with tempfile.TemporaryDirectory(prefix="vf_strip_") as tmp:
+        files = proxy_frames(proxy, first, last, Path(tmp))
+        tiles = []
+        for pos, tick in enumerate(wanted):
+            t = _tick_time(manifest, tick)
+            until = _tick_time(manifest, wanted[pos + 1]) if pos + 1 < len(wanted) else t + tick_len
+            said = " ".join(s["text"] for s in segments if t - 1e-6 <= s["t"] < until - 1e-6)
+            label = _tick_label(manifest, tick)
+            if tick in kept_by_tick:
+                label += f"   = kept #{kept_by_tick[tick]['n']:03d}"
+            tiles.append({"path": files[tick - first], "label": label, "text": said})
+        cols = max(1, min(args.cols, len(tiles)))
+        rows = -(-len(tiles) // cols)
+        set_font(args.font)
+        text_lines = 0
+        if segments and args.caption_lines > 0 and font_covers(_font(TEXT_SIZE), "".join(t["text"] for t in tiles)):
+            text_lines = args.caption_lines
+        header = (f"strip {_tick_label(manifest, first)} - {_tick_label(manifest, last)} | "
+                  f"{len(tiles)} of {last - first + 1} sampled moments | from the proxy video")
+        size, _, _ = build_sheet(tiles, cols, rows, header, out, quality=88, text_lines=text_lines)
+    print(f"strip sheet: {out}  ({size[0]}x{size[1]}, {len(tiles)} tiles, one per sampled moment, proxy quality)")
+    if thinned:
+        print(f"note: the span holds {last - first + 1} sampled moments; {len(tiles)} evenly spaced ones are shown. "
+              "Narrow the span or raise --max to see every one.")
+    return 0
+
+
+def cmd_crop(args) -> int:
+    from PIL import Image
+    bundle = Path(args.dir)
+    manifest = load(bundle)
+    try:
+        number = int(str(args.frame).lstrip("#"))
+    except ValueError:
+        raise YtFramesError("FRAME is a kept frame number such as 12 or #012") from None
+    fr = next((f for f in manifest["frames"] if f["n"] == number), None)
+    if fr is None:
+        raise YtFramesError(f"there is no frame #{number}; the bundle has #1 to #{len(manifest['frames'])}")
+    if not fr.get("file") or not (bundle / fr["file"]).is_file():
+        raise YtFramesError(f"the full-size picture of frame #{number} is not in this folder")
+    if args.box:
+        try:
+            box = [float(v) for v in args.box.split(",")]
+        except ValueError:
+            box = []
+        if len(box) != 4 or not (0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1):
+            raise YtFramesError("--box is x0,y0,x1,y1 as fractions of the picture, e.g. 0.1,0.5,0.6,0.9")
+        what = "the given region"
+    else:
+        box = fr.get("changed_box")
+        if not box:
+            raise YtFramesError(f"frame #{number} has no marked region (the whole picture changed, or nothing did); "
+                                "pass --box x0,y0,x1,y1 to choose one")
+        what = "what changed since the frame before"
+    pad = max(0.0, args.pad)
+    with Image.open(bundle / fr["file"]) as im:
+        im = im.convert("RGB")
+        left, top = int(max(0.0, box[0] - pad) * im.width), int(max(0.0, box[1] - pad) * im.height)
+        right, bottom = int(min(1.0, box[2] + pad) * im.width + 0.5), int(min(1.0, box[3] + pad) * im.height + 0.5)
+        part = im.crop((left, top, max(right, left + 1), max(bottom, top + 1)))
+    scale = min(4.0, MAX_SHEET_EDGE / max(part.size))
+    if scale > 1.05:
+        part = part.resize((max(1, int(part.width * scale)), max(1, int(part.height * scale))), Image.LANCZOS)
+    out = Path(args.out) if args.out else bundle / f"crop_{number:03d}.jpg"
+    save_image(part, out, 90)
+    print(f"crop of frame #{number:03d} at {fmt_ts(fr['t'])}: {out}  ({part.width}x{part.height}, {what}, "
+          f"region x {box[0]:.2f}-{box[2]:.2f}, y {box[1]:.2f}-{box[3]:.2f})")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="vf_bundle", description="Open and query a video-frames bundle.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("open", help="safely extract and verify the zip part(s), then print the reading plan")
+    a.add_argument("zips", nargs="+")
+    a.add_argument("--dest", required=True, help="a new, empty folder")
+    a.set_defaults(func=cmd_open)
+    a = sub.add_parser("plan", help="print the reading plan, or one sheet with its captions")
+    a.add_argument("dir")
+    a.add_argument("--sheet", type=int, default=None)
+    a.set_defaults(func=cmd_plan)
+    a = sub.add_parser("at", help="what was on screen at a time")
+    a.add_argument("dir")
+    a.add_argument("time")
+    a.add_argument("--window", type=float, default=15.0)
+    a.set_defaults(func=cmd_at)
+    a = sub.add_parser("find", help="search the captions")
+    a.add_argument("dir")
+    a.add_argument("query")
+    a.add_argument("--max", type=int, default=20)
+    a.set_defaults(func=cmd_find)
+    a = sub.add_parser("frames", help="list kept frames in a time range")
+    a.add_argument("dir")
+    a.add_argument("start")
+    a.add_argument("end")
+    a.set_defaults(func=cmd_frames)
+    a = sub.add_parser("zoom", help="build a larger sheet of the full-size frames in a time range")
+    a.add_argument("dir")
+    a.add_argument("start")
+    a.add_argument("end")
+    a.add_argument("--cols", type=int, default=2)
+    a.add_argument("--max", type=int, default=6)
+    a.add_argument("--caption-lines", type=int, default=4)
+    a.add_argument("--font", default=None)
+    a.add_argument("-o", "--out", default=None)
+    a.set_defaults(func=cmd_zoom)
+    a = sub.add_parser("strip", help="show a time span second by second, from the proxy video")
+    a.add_argument("dir")
+    a.add_argument("start")
+    a.add_argument("end")
+    a.add_argument("--cols", type=int, default=4)
+    a.add_argument("--max", type=int, default=16)
+    a.add_argument("--caption-lines", type=int, default=3)
+    a.add_argument("--font", default=None)
+    a.add_argument("-o", "--out", default=None)
+    a.set_defaults(func=cmd_strip)
+    a = sub.add_parser("still", help="one exact sampled second, from the proxy video")
+    a.add_argument("dir")
+    a.add_argument("time")
+    a.add_argument("-o", "--out", default=None)
+    a.set_defaults(func=cmd_still)
+    a = sub.add_parser("crop", help="enlarge the changed region (or --box) of one kept frame")
+    a.add_argument("dir")
+    a.add_argument("frame")
+    a.add_argument("--box", default=None, help="x0,y0,x1,y1 as fractions of the picture")
+    a.add_argument("--pad", type=float, default=0.04)
+    a.add_argument("-o", "--out", default=None)
+    a.set_defaults(func=cmd_crop)
+    a = sub.add_parser("transcribe", help="turn the bundle's sound into text with word times (needs faster-whisper)")
+    a.add_argument("dir")
+    a.add_argument("--terms", default=None, help="text file of names and terms read on screen, one per line or comma-separated")
+    a.add_argument("--lang", default=None, help="spoken language, e.g. ko or en (default: the video's, else detected)")
+    a.add_argument("--model", default=ASR_MODEL, help=f"faster-whisper model name or folder (default {ASR_MODEL}; small is faster)")
+    a.add_argument("--start", type=parse_ts, default=None, help="try one span only; prints the text, saves nothing")
+    a.add_argument("--end", type=parse_ts, default=None)
+    a.add_argument("--discard", action="store_true", help="delete an earlier transcription")
+    a.set_defaults(func=cmd_transcribe)
+    a = sub.add_parser("words", help="every word in a time range, with the frame it was spoken over")
+    a.add_argument("dir")
+    a.add_argument("start")
+    a.add_argument("end")
+    a.set_defaults(func=cmd_words)
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except YtFramesError as exc:
+        print(f"vf_bundle: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
