@@ -58,14 +58,14 @@ counts and how large the tiles are drawn:
 
 | `--preset` | Use for | Effect |
 |---|---|---|
-| `general` (default) | talks, slides, explainers, whiteboards | keeps a frame when about one short line of text changes; 3x3 tiles |
+| `general` (default) | talks, slides, explainers, boards (a lecturer in front of one is recognised) | keeps a frame when about one short line of text changes; 3x3 tiles |
 | `screen` | code, terminals, app walkthroughs | catches a single typed line; captures at 720p; 2x2 tiles so small text stays legible |
 | `camera` | filmed footage, vlogs, sport | keeps scene changes only; 4x4 tiles |
 
 Other useful options: `--start 1:30 --end 9:00` for a part of a long video,
 `--max-sheets N` to change the size of the result (default 20 sheets),
 `--subs FILE` to supply captions the site does not have, `--no-full-frames` for
-a smaller upload, `--no-audio` to leave the sound out, `--no-motion-mask` when an area the tool ignored as constant
+a smaller upload, `--no-audio` to leave the sound out, `--no-board` when a person in front of a board was recognised wrongly (step 3), `--no-motion-mask` when an area the tool ignored as constant
 motion turns out to matter (see step 3). `python ytframes.py --help` lists the
 rest.
 
@@ -136,6 +136,15 @@ an inset camera, clock or progress bar when choosing frames. That is normally
 right. If the bundle has no captions and that area is burned-in subtitles, the
 spoken content lives there: read it with `strip`, or ask for a rerun with
 `--no-motion-mask`.
+
+A `NOTE` that "someone moves in front of a board" means a tile stands for a piece of new
+writing, shown at the second in which the lecturer covers least of it, so `t` can be some
+seconds after it was written. To see the writing itself or a gesture, `strip` the seconds
+before `t`; `point` draws the whole picture, look for the hand. Handwriting is easy to misread:
+open the frame full size, and check a symbol against what is said (the voice names "lambda",
+the board shows the letter).
+Subtitles burned into such a picture change too fast to be kept: read them with `strip`, or ask
+for a rerun with `--no-board`, which the user should also try when the note is wrong.
 
 ### Step 3b: transcribe the sound
 

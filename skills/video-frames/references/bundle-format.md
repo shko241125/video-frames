@@ -69,7 +69,7 @@ sits with the picture it was spoken over.
 | `schema` | `"video-frames/3"` |
 | `tool` | name and version of the maker |
 | `source` | `kind` (`youtube`, `url`, `file`), `url`, `id`, `title`, `channel`, `duration`, `upload_date`, `language`, `description` (first 5,000 characters), `chapters` `[{"t","title"}]` (from the site, or from "챕터 N:" / "Chapter N" lines of a pasted transcript) |
-| `sampling` | `preset`, `fps`, `start`, `end`, `height`, `image_format`, `dedup`, `change_threshold_pct`, `cell_delta`, `fine_delta`, `max_gap`, `grid` `[cols, rows]`, `max_sheets`, `motion_mask` (`{"area_pct","box"}` or `null`), and the counts below |
+| `sampling` | `preset`, `fps`, `start`, `end`, `height`, `image_format`, `dedup`, `change_threshold_pct`, `cell_delta`, `fine_delta`, `max_gap`, `grid` `[cols, rows]`, `max_sheets`, `motion_mask` (`{"area_pct","box"}` or `null`), `board` (since 3.4.3; true when frames were chosen by the board rule below), and the counts below |
 | `frames[]` | one per kept frame, in time order (below) |
 | `sheets[]` | `n`, `file`, `t_start`, `t_end`, `frames` `[first n, last n]`, `size` `[w, h]`, `transcript` `[first index, last index]` or `null` |
 | `transcript` | `available`; with captions also `segments`, `kind` (`manual`, `auto`, `file`), `lang`, `drawn_on_sheets`, `word_times`, and `not_drawn_reason` when the font could not draw them |
@@ -100,7 +100,7 @@ Each entry of `frames[]`:
 | `n` | 1-based number shown on the sheet as `#001` |
 | `tick`, `t` | sample index and its time in seconds |
 | `until` | time this picture stops standing for the screen |
-| `reason` | `first`; `change` or `cut` (a cut changed at least half the picture); `scene_end` (the last picture of a scene, kept because it shows a small addition the earlier kept frame lacks); `interval` (nothing changed for `max_gap` seconds); `sample` (dedup was off) |
+| `reason` | `first`; `change` or `cut` (a cut changed at least half the picture); `scene_end` (the last picture of a scene, kept because it shows a small addition the earlier kept frame lacks); `interval` (nothing changed for `max_gap` seconds); `writing` (new writing on a board, see the board rule); `sample` (dedup was off) |
 | `score` | percent of the picture that changed against the frame it was compared with; `null` for the first |
 | `changed_box` | `[x0, y0, x1, y1]` as fractions of the picture: where this frame differs from the kept frame before it. `null` for the first frame, when nothing differs, or when the region covers more than 35% of the picture. Drawn on the sheet as pink corner brackets |
 | `skipped_changes` | changed samples between this frame and the next kept one that the sheet budget removed. When it is not zero the frame does not stand for the whole span up to `until` |
@@ -147,7 +147,18 @@ is not just a pointer, or when `max_gap` seconds have passed. Around that rule:
    cross-fade or a slide that is still filling in) and the next sample still
    differs, it is passed over, at most 2 ticks in a row. A picture that is its
    own content, even for one tick, is not a step and is kept.
-5. **Scene end.** When a change is kept, the last quiet sample before it is
+5. **Board rule** (since 3.4.3, `--no-board` turns it off). When more than half of the seconds
+   count as changed, the picture is looked at again in cells of 16 x 16 pixels at 512 x 288.
+   If three quarters of the time at least 70% of the cells rest and the camera jumps at most
+   three times a minute, somebody is moving in front of a board. What rests in a cell for 4 s
+   is the board's content; what hides it for up to 25 s before the same content is back was
+   the person. A frame is kept for each piece of new writing (when the writer pauses for 3 s),
+   taken at the second, before the next piece, at which the new writing and the board are least
+   covered; a second or third one when a part stays hidden. `t` can therefore be some seconds
+   after the writing; the frame before it ends (`until`) where the writing began. `changed_box`
+   surrounds the new writing, `score` is its share of the picture, the pointer is not followed.
+   Filmed lectures in which the camera follows the speaker all the time do not qualify.
+6. **Scene end.** When a change is kept, the last quiet sample before it is
    also kept if it shows a content-shaped difference (at least 0.05%) from the
    earlier kept frame that the new frame does not also show.
 

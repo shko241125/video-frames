@@ -463,6 +463,11 @@ def cmd_find(args) -> int:
     near = {}
     for heard, term in manifest["transcript"].get("near") or []:
         near.setdefault(term.casefold(), []).append(heard.casefold())
+        pairs = list(zip(term.casefold().split(), heard.casefold().split()))
+        if len(pairs) > 1:                   # of a term of several words only one was misheard
+            for right, wrong in pairs:
+                if right != wrong:
+                    near.setdefault(right, []).append(wrong)
     spellings = {w: [w] + near.get(w, []) for w in words}
     spoken = {bare for s in segments for bare in re.findall("[\uac00-\ud7a3]+|[A-Za-z]+", s["text"])}
     for w in words:                          # Feature finds its Korean spelling, and the other way round
@@ -678,7 +683,7 @@ def said_in_korean(korean: str, latin: str, sure: bool = False) -> str:
     short sounds are refused: they also fit ordinary Korean words."""
     if not re.fullmatch("[\uac00-\ud7a3]{2,20}", korean) or not re.fullmatch("[A-Za-z]{4,30}", latin):
         return ""
-    if sure and korean in ("\ubcf4\ud1b5", "\ubcf4\uc2e4"):      # "usually" and "will see", not button and visual
+    if sure and korean in ("\ubcf4\ud1b5", "\ubcf4\uc2e4", "\uc870\uac74\uc744"):     # "usually", "will see", "the condition": not button, visual, orthogonal
         return ""
     en = _en_sound(latin)
     hard = sum(x not in _VOWELS for x in en)
@@ -704,6 +709,34 @@ def _letters(word: str) -> str:
     """Korean syllables as their letters, so that one wrong vowel is one difference."""
     import unicodedata
     return unicodedata.normalize("NFD", word)
+
+
+def near_phrases(segments: list, terms: list) -> list:
+    """[(heard, term, times)]: a term of several words of which one was heard as a similar
+    word: "reading entry" where the board says "leading entry". The other words vouch for it."""
+    import difflib
+
+    def plain(word):
+        """In lower case, without marks and Korean particles: "entry" for an entry with one."""
+        low = re.sub(r"^\W+|\W+$", "", word).casefold()
+        latin = re.match("([a-z]{2,})[\uac00-\ud7a3]{1,4}$", low)
+        return latin.group(1) if latin else ko_stems(low)[-1] if re.fullmatch("[\uac00-\ud7a3]{2,20}", low) else low
+
+    heard = [plain(w[1]) for s in segments for w in s["w"]]
+    wanted = {tuple(plain(p) for p in t.split()): t for t in terms if 2 <= len(t.split()) <= 5}
+    found = {}
+    for want, term in wanted.items():
+        for i in range(len(heard) - len(want) + 1):
+            got = tuple(heard[i:i + len(want)])
+            odd = [k for k in range(len(want)) if got[k] != want[k]]
+            if len(odd) != 1 or got in wanted:
+                continue
+            a, b = got[odd[0]], want[odd[0]]
+            if min(len(a), len(b)) >= 3 and not a.startswith(b) and not b.startswith(a) \
+                    and difflib.SequenceMatcher(None, _letters(a), _letters(b)).ratio() >= 0.75:
+                key = (" ".join(got), term)
+                found[key] = found.get(key, 0) + 1
+    return [(got, term, n) for (got, term), n in found.items()]
 
 
 def near_misses(segments: list, terms: list) -> list:
@@ -742,7 +775,7 @@ def near_misses(segments: list, terms: list) -> list:
         # an ordinary word ("files") is no mishearing of a name ("Liles")
         if best and not (bare.isascii() and bare.islower() and not known[best[0]].islower()):
             found.append((bare, known[best[0]], times))
-    return sorted(found, key=lambda f: -f[2])
+    return sorted(found + near_phrases(segments, terms), key=lambda f: -f[2])
 
 
 def asr_segment(seg) -> dict:

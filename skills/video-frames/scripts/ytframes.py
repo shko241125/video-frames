@@ -33,7 +33,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-__version__ = "3.4.2"
+__version__ = "3.4.3"
 SCHEMA = "video-frames/3"
 
 # Change detection compares two grayscale thumbnails of each frame: a coarse one
@@ -57,6 +57,19 @@ MASK_MAX_AREA = 0.2      # ... and is ignored, unless that would hide more than 
 MASK_EDGE_RATE = 0.1     # around such a cell, cells that change this often belong to the same area
 MASK_WINDOW = 120        # ticks judged together, so an inset that is moved or removed is still found
 MASK_MIN_PAIRS = 8
+
+# Someone in front of a board: the person never rests, the writing does.
+BOARD_W, BOARD_H, BOARD_CELL = 512, 288, 16      # looked at in cells of 16 x 16 pixels
+BOARD_DELTA = 14         # a pixel counts as changed when it moves by more than this
+BOARD_SHARE = 5          # a cell counts as changed when more than this many of its 256 pixels do
+BOARD_HOLD = 4.0         # what rests for this many seconds is on the board
+BOARD_PASSING = 25.0     # what covered a cell for less than this, and then the old content is back, was the person
+BOARD_PAUSE = 3.0        # new writing is shown once the writer has paused this long ...
+BOARD_MUCH = 0.12        # ... or, this long after it began, once this share of the picture is new
+BOARD_LONG = 8.0
+BOARD_BUSY = 0.5         # looked for when the usual rule finds more than this share of the seconds changed
+BOARD_REST = 0.7         # and it is a board when this share of the picture rests from one second to the next
+BOARD_CUTS = 3.0         # and the camera jumps or swings less often than this per minute
 
 # What kind of video it is decides how sensitive to be and how big to draw.
 PRESETS = {
@@ -896,6 +909,154 @@ def select_frames(times: list, sigs: list, threshold: float, max_gap: float, bud
     return kept, stats
 
 
+# --------------------------------------------------------------------------- board
+
+def board_picture(path: Path):
+    from PIL import Image, ImageFilter
+    with Image.open(path) as im:
+        im.draft("L", (BOARD_W, BOARD_H))
+        return im.convert("L").resize((BOARD_W, BOARD_H), Image.BOX).filter(ImageFilter.BoxBlur(1))
+
+
+def _board_cells(a, b) -> bytes:
+    """One byte per cell: not 0 where two pictures differ."""
+    from PIL import Image, ImageChops
+    diff = ImageChops.difference(a, b).point(lambda v: 255 if v > BOARD_DELTA else 0)
+    small = diff.resize((BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL), Image.BOX)
+    return small.point(lambda v: 255 if v > BOARD_SHARE * 255 / BOARD_CELL ** 2 else 0).tobytes()
+
+
+def read_board(pictures, step: float) -> dict:
+    """What a board shows while someone moves in front of it.
+
+    For every cell the content that last rested for BOARD_HOLD seconds is remembered. A
+    person passing by never rests, so the memory keeps the writing behind them. Someone
+    who does stand still is taken for writing at first; when the old content is back soon
+    after, that is undone.
+    Returns {"new": {cell: [ticks at which it got new content]}, "covered": [cells that
+    differ from the board, per tick], "rest": [share of the picture at rest, per tick]}."""
+    from PIL import Image
+    cols, rows = BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL
+    count, hold = cols * rows, max(1, round(BOARD_HOLD / step) - 1)
+    new = {k: [] for k in range(count)}
+    covered, rest, still, known = [], [], [0] * count, bytearray(count)
+    board = older = before = None
+
+    def put(target, picture, cells):
+        flat = bytearray(count)
+        for k in cells:
+            flat[k] = 255
+        target.paste(picture, (0, 0), Image.frombytes("L", (cols, rows), bytes(flat)).resize(target.size, Image.NEAREST))
+
+    for i, picture in enumerate(pictures):
+        if board is None:
+            board, older, before = picture.copy(), picture.copy(), picture
+            covered.append(bytes(count))
+            rest.append(1.0)
+            continue
+        moved = _board_cells(before, picture)
+        before = picture
+        still = [0 if m else c + 1 for m, c in zip(moved, still)]
+        rest.append(moved.count(0) / count)
+        off = _board_cells(board, picture)
+        ready = [k for k in range(count) if still[k] >= hold and (off[k] or not known[k])]
+        if ready:
+            fresh = [k for k in ready if known[k] and off[k]]
+            if fresh:
+                was = _board_cells(older, picture)
+                back = [k for k in fresh if not was[k] and new[k] and (i - new[k][-1]) * step <= BOARD_PASSING]
+                gone = set(back)
+                for k in back:
+                    new[k].pop()
+                written = [k for k in fresh if k not in gone]
+                put(older, board, written)
+                for k in written:
+                    new[k].append(i)
+            put(board, picture, ready)
+            for k in ready:
+                known[k] = 1
+            off = _board_cells(board, picture)
+        covered.append(off)
+    return {"new": new, "covered": covered, "rest": rest}
+
+
+def is_board(rest: list, step: float) -> bool:
+    if len(rest) * step < 30:
+        return False
+    cuts = sum(1 for i in range(1, len(rest)) if rest[i] < 0.5 <= rest[i - 1])
+    return sorted(rest[1:])[(len(rest) - 1) // 4] >= BOARD_REST and cuts * 60.0 / (len(rest) * step) <= BOARD_CUTS
+
+
+def select_board_frames(times: list, board: dict, max_gap: float, budget: int):
+    """Choose frames by what was written, not by who moved: one for each addition, and of the
+    seconds until the next one that in which the new writing and the board are least covered.
+    Same result as select_frames."""
+    n, step = len(times), (times[-1] - times[0]) / max(1, len(times) - 1) or 1.0
+    cols, rows = BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL
+    at = [[] for _ in range(n)]
+    for k, ticks in board["new"].items():
+        for i in ticks:
+            at[i].append(k)
+    hold, pause = max(1, round(BOARD_HOLD / step) - 1), max(1, round(BOARD_PAUSE / step))
+    events, cells, first, quiet = [(0, 0, set())], set(), None, 0        # (first tick, last tick, cells)
+    for i in range(1, n):
+        if at[i]:
+            first = i if first is None else first
+            cells |= set(at[i])
+            quiet = 0
+        elif cells:
+            quiet += 1
+        if cells and (quiet >= pause or i == n - 1
+                      or (len(cells) >= BOARD_MUCH * cols * rows and (i - first) * step >= BOARD_LONG)):
+            if len(cells) >= 2:                          # one cell alone is noise
+                events.append((first, i - quiet, cells))
+            cells, first, quiet = set(), None, 0
+
+    def least_covered(a, b, wanted):
+        return min(range(a, max(a + 1, b)), key=lambda i: (sum(1 for v in board["covered"][i] if v)
+                                                           + 5 * sum(1 for k in wanted if board["covered"][i][k]), i))
+    kept = []
+    for e, (first, last, cells) in enumerate(events):
+        until = events[e + 1][0] - hold if e + 1 < len(events) else n
+        best = least_covered(last, until, cells)
+        if kept and best <= kept[-1]["i"]:
+            continue
+        while kept and max_gap > 0 and times[best] - times[kept[-1]["i"]] >= 2 * max_gap:
+            a = kept[-1]["i"] + round(max_gap / step)    # nothing new for long: still show how it goes on
+            kept.append({"i": least_covered(a, min(a + round(max_gap / step / 2), best), ()), "score": 0.0,
+                         "reason": "interval", "from": None, "cells": set()})
+        began = max(kept[-1]["i"] + 1, first - hold) if kept else None
+        picks, unseen = [best], {k for k in cells if board["covered"][best][k]}
+        while len(unseen) >= 4 and len(picks) < 3:       # a part the person hides here is shown by another second
+            more = min(range(last, max(last + 1, until)), key=lambda i: (sum(1 for k in unseen if board["covered"][i][k]), i))
+            left = {k for k in unseen if board["covered"][more][k]}
+            if len(unseen) - len(left) < 4:
+                break
+            picks.append(more)
+            unseen = left
+        for i in sorted(set(picks)):
+            kept.append({"i": i, "score": round(100.0 * len(cells) / (cols * rows), 2) if e else None,
+                         "reason": "writing" if e else "first", "from": began, "cells": cells})
+            began = None
+    while max_gap > 0 and times[-1] - times[kept[-1]["i"]] >= 1.5 * max_gap:
+        a = kept[-1]["i"] + round(max_gap / step)
+        kept.append({"i": least_covered(a, min(a + round(max_gap / step / 2), n), ()), "score": 0.0,
+                     "reason": "interval", "from": None, "cells": set()})
+    candidates = [item["i"] for item in kept if item["reason"] != "interval"]
+    if budget and len(kept) > budget:
+        kept = _fit_budget(kept, times, budget)
+    for k, item in enumerate(kept):
+        nxt = kept[k + 1]["i"] if k + 1 < len(kept) else n
+        item["skipped"] = sum(1 for i in candidates if item["i"] < i < nxt)
+        cells = item.pop("cells")
+        xs, ys = [c % cols for c in cells], [c // cols for c in cells]
+        item["box"] = [round(min(xs) / cols, 4), round(min(ys) / rows, 4), round((max(xs) + 1) / cols, 4),
+                       round((max(ys) + 1) / rows, 4)] if cells else None
+    lost = len(set(candidates) - {item["i"] for item in kept})
+    return kept, {"sampled": n, "kept": len(kept), "dropped_similar": n - len(kept) - lost, "dropped_blank": 0,
+                  "dropped_transition": 0, "dropped_budget": lost, "blank_ticks": []}
+
+
 # --------------------------------------------------------------------------- pointer
 
 def _spots(before, after, mask):
@@ -1534,6 +1695,13 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
         per_sheet = opts.cols * opts.rows
         budget = opts.max_sheets * per_sheet if opts.max_sheets else 0
         kept, stats = select_frames(times, sigs, opts.threshold, opts.max_gap, budget, dedup=not opts.no_dedup)
+        found = stats["dropped_budget"] + sum(1 for item in kept if item["reason"] != "interval")
+        on_board = False
+        if not opts.no_dedup and not opts.no_board and found > BOARD_BUSY * len(sampled):
+            board = read_board((board_picture(f["path"]) for f in sampled), step)
+            if is_board(board["rest"], step):            # the changes were the person's, not the board's
+                on_board, mask = True, None
+                kept, stats = select_board_frames(times, board, opts.max_gap, budget)
         blank_times = [times[i] for i in stats.pop("blank_ticks")]
 
         frames = []
@@ -1553,12 +1721,12 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
             else:
                 with Image.open(src["path"]) as im:
                     save_image(im.convert("RGB"), bundle / rel, max(opts.quality, 80))
-            box = None
-            if n > 1 and item["reason"] != "sample":
+            box = item.get("box")
+            if n > 1 and item["reason"] != "sample" and not on_board:
                 _, diff = compare(sigs[kept[n - 2]["i"]], sigs[item["i"]])
-                _, found = change_shape(diff)
-                if found and (found[2] - found[0]) * (found[3] - found[1]) <= BOX_MAX_AREA:
-                    box = found
+                _, box = change_shape(diff)
+            if box and (box[2] - box[0]) * (box[3] - box[1]) > BOX_MAX_AREA:
+                box = None
             frames.append({"n": n, "tick": src["tick"], "t": src["t"], "until": round(until, 3),
                            "score": item["score"], "reason": item["reason"], "changed_box": box,
                            "skipped_changes": item["skipped"], "file": rel})
@@ -1573,7 +1741,9 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
         audio = build_audio(video, bundle, start, span_end, int(opts.audio_mb * 1048576))
 
     pointer = {"available": False, "reason": "turned off with --no-pointer"}
-    if not opts.no_pointer:
+    if on_board:
+        pointer = {"available": False, "reason": "someone stands in front of the board and moves; look for the hand in the picture"}
+    elif not opts.no_pointer:
         print("      following the mouse pointer or pen ...")
         keep = None
         if mask:
@@ -1676,6 +1846,9 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
             files[name] = {"bytes": path.stat().st_size, "sha256": sha256_of(path), "part": part_name}
 
     notes = []
+    if on_board:
+        notes.append("Someone moves in front of a board that rests, so frames were chosen by what was written, each at a "
+                     "second in which the board is least covered. Gestures are only in the proxy video.")
     if stats["dropped_budget"]:
         notes.append(f"{stats['dropped_budget']} changed frames were left out to fit --max-sheets; "
                      "those on screen for the shortest time went first. A frame whose skipped_changes is "
@@ -1723,7 +1896,7 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
                      "max_gap": opts.max_gap, "grid": [opts.cols, opts.rows],
                      "max_sheets": opts.max_sheets,
                      "motion_mask": {"area_pct": mask["area_pct"], "box": mask["box"]} if mask else None,
-                     **stats},
+                     "board": on_board, **stats},
         "frames": frames,
         "sheets": sheets,
         "transcript": transcript,
@@ -1813,6 +1986,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-dedup", action="store_true", help="keep every sampled frame (subject to --max-sheets)")
     p.add_argument("--no-motion-mask", action="store_true",
                    help="do not ignore an area that moves all the time (inset camera, clock, burned-in subtitles)")
+    p.add_argument("--no-board", action="store_true",
+                   help="do not treat a person in front of a board specially: keep a frame whenever the picture changes")
     p.add_argument("--grid", default=None, help="tiles per sheet as COLSxROWS (default from the preset: 3x3)")
     p.add_argument("--max-sheets", type=int, default=20, help="most sheets to produce; 0 for no limit (default 20)")
     p.add_argument("--format", choices=["auto", "webp", "jpg"], default="auto",
@@ -1937,6 +2112,9 @@ def main(argv=None) -> int:
         if s["motion_mask"]:
             print(f"      ignored a constantly moving area ({s['motion_mask']['area_pct']}% of the picture); "
                   "--no-motion-mask turns this off")
+        if s["board"]:
+            print("      someone moves in front of a board: kept a frame for each new piece of writing, "
+                  "with the board least covered; --no-board turns this off")
         proxy = manifest["proxy"]
         if proxy["available"]:
             print(f"      proxy video: all {proxy['ticks']} sampled seconds in {proxy['bytes'] / 1048576:.1f} MB "
