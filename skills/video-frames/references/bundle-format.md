@@ -151,9 +151,10 @@ is not just a pointer, or when `max_gap` seconds have passed. Around that rule:
    also kept if it shows a content-shaped difference (at least 0.05%) from the
    earlier kept frame that the new frame does not also show.
 
-When more frames survive than `max_sheets` allows, the capture is cut into that
-many equal time slots and the highest-scoring frame in each slot stays, so
-coverage remains even; leftover room goes to the next strongest changes. The
+When more frames survive than `max_sheets` allows, frames are left out one by one, each
+time the one that costs least: the seconds during which the sheets would show an older
+picture than the video did, times how much had changed. Pictures that pass by while someone
+scrolls go first, a page that stayed is kept, and coverage remains even. The
 manifest counts those as `dropped_budget` and says so in `notes`.
 
 ## Presets
@@ -184,7 +185,8 @@ MP4 demuxer and restricts ffmpeg to local files.
 fractions of the picture, one entry per move, looked at 5 times a second at up to 960
 pixels width. Between two entries the pointer rested. It is found as the one small thing
 that leaves one spot and appears at another over a resting picture, so it can also be a
-pen tip or text being typed, never a hand. `sampling.motion_mask` is left out,
+pen tip or text being typed, never a hand. A place only reached and left by far jumps, ten times or
+more, is dropped: a hand in an inset camera, the line number in a status bar. `sampling.motion_mask` is left out,
 and so are minutes in which the whole picture keeps changing (filmed footage).
 
 Measured against the real cursor of a ten-minute screencast: within 2% of the picture's

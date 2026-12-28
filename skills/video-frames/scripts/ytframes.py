@@ -33,7 +33,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-__version__ = "3.4.1"
+__version__ = "3.4.2"
 SCHEMA = "video-frames/3"
 
 # Change detection compares two grayscale thumbnails of each frame: a coarse one
@@ -775,6 +775,45 @@ def apply_motion_mask(sigs: list, mask: dict) -> None:
         sig.f = ImageChops.multiply(sig.f, keep_f)
 
 
+def _fit_budget(kept: list, times: list, budget: int) -> list:
+    """Leave out frames until the budget is met, each time the one that costs least.
+
+    The cost is the time during which the sheets would then show an older picture than
+    the video did, times how much the picture had changed. So the pictures passing by
+    while someone scrolls go first, a page that stayed for long is kept, and a stretch
+    that already lost frames gets dearer, which keeps the coverage even."""
+    import heapq
+    step = (times[-1] - times[0]) / max(1, len(times) - 1)
+    starts = [times[item["i"]] for item in kept] + [times[-1] + step]
+    weight = [0.01 if item["reason"] == "interval" else min(1.0, item["score"] or 0.0) for item in kept]
+    before, after = list(range(-1, len(kept) - 1)), list(range(1, len(kept) + 1))
+    hidden = [0.0] * len(kept)               # cost already put on this frame by what was left out after it
+
+    def cost(k):
+        own = (starts[k + 1] - starts[k]) * weight[k]
+        return (own + hidden[k] + hidden[before[k]], weight[k], kept[k]["score"] or 0.0, k)
+
+    heap = [cost(k) for k in range(1, len(kept))]
+    heapq.heapify(heap)
+    gone, left = set(), len(kept)
+    while left > max(1, budget):
+        entry = heapq.heappop(heap)
+        k = entry[3]
+        if k in gone:
+            continue
+        now = cost(k)
+        if now[0] > entry[0] + 1e-9:
+            heapq.heappush(heap, now)
+            continue
+        gone.add(k)
+        left -= 1
+        hidden[before[k]] = now[0]
+        after[before[k]] = after[k]
+        if after[k] < len(kept):
+            before[after[k]] = before[k]
+    return [item for k, item in enumerate(kept) if k not in gone]
+
+
 def select_frames(times: list, sigs: list, threshold: float, max_gap: float, budget: int, dedup: bool = True):
     """Choose which sampled frames to keep.
 
@@ -785,8 +824,8 @@ def select_frames(times: list, sigs: list, threshold: float, max_gap: float, bud
         settled picture is kept instead of a half-faded one;
       * when a scene ends with a small addition that never reached the threshold,
         the last frame of that scene is kept too (reason "scene_end").
-    If more frames survive than the budget allows, time is cut into equal buckets and
-    the strongest change in each bucket wins, so coverage stays even.
+    If more frames survive than the budget allows, _fit_budget leaves out those that
+    were on screen for the shortest time.
     Returns (kept, stats); kept items are {"i", "score", "reason", "from", "skipped"}.
     """
     n = len(times)
@@ -840,39 +879,20 @@ def select_frames(times: list, sigs: list, threshold: float, max_gap: float, bud
             else:
                 stable, deferred, defer_from = i, 0, None
         scene_end()
-    after_dedup = len(kept)
-    candidates = [item["i"] for item in kept]
+    # the picture kept every max_gap seconds while nothing happens is no change when it goes
+    candidates = [item["i"] for item in kept if item["reason"] != "interval"]
     if budget and len(kept) > budget:
-        t0, t1 = times[0], times[-1]
-        span = max(t1 - t0, 1e-9)
-        head = kept[0]["i"]
-        best = {}
-        for item in kept:
-            if item["i"] == head:
-                bucket, rank = 0, float("inf")
-            else:
-                bucket = min(budget - 1, int((times[item["i"]] - t0) / span * budget))
-                rank = item["score"] or 0.0
-            if bucket not in best or rank > best[bucket][0]:
-                best[bucket] = (rank, item)
-        chosen = {item["i"]: item for _, item in best.values()}
-        chosen[head] = kept[0]
-        spare = budget - len(chosen)
-        if spare > 0:
-            rest = sorted((it for it in kept if it["i"] not in chosen),
-                          key=lambda it: (-(it["score"] or 0.0), it["i"]))
-            for item in rest[:spare]:
-                chosen[item["i"]] = item
-        kept = [chosen[i] for i in sorted(chosen)]
+        kept = _fit_budget(kept, times, budget)
     # Changed samples that the budget removed between one kept frame and the next:
     # where this is not zero, the kept frame does NOT stand for the whole span.
     for k, item in enumerate(kept):
         nxt = kept[k + 1]["i"] if k + 1 < len(kept) else n
         item["skipped"] = sum(1 for i in candidates if item["i"] < i < nxt)
+    lost = len(set(candidates) - {item["i"] for item in kept})
     stats = {"sampled": n, "kept": len(kept),
-             "dropped_similar": n - after_dedup - len(blanks) - transitions,
+             "dropped_similar": n - len(kept) - lost - len(blanks) - transitions,
              "dropped_blank": len(blanks), "dropped_transition": transitions,
-             "dropped_budget": after_dedup - len(kept), "blank_ticks": blanks}
+             "dropped_budget": lost, "blank_ticks": blanks}
     return kept, stats
 
 
@@ -989,6 +1009,24 @@ def drop_blips(track: list) -> list:
     return out
 
 
+def drop_beacons(track: list, visits: int = 10) -> list:
+    """Remove places that are only ever reached and left by a far jump, again and again: the
+    speaker's hand in an inset camera, the line number in an editor's status bar. A pointer
+    travels, and it does not come back ten times to the same spot from far away."""
+    def apart(a, b):
+        return max(abs(a[1] - b[1]), abs(a[2] - b[2]))
+    seen, i = [], 0
+    while i < len(track):
+        j = i
+        while j + 1 < len(track) and apart(track[j + 1], track[i]) <= 0.03:
+            j += 1
+        if (i == 0 or apart(track[i - 1], track[i]) > 0.12) and (j + 1 == len(track) or apart(track[j], track[j + 1]) > 0.12):
+            seen.append(track[i])
+        i = j + 1
+    fixed = [v for v in seen if sum(apart(v, o) <= 0.03 for o in seen) >= visits]
+    return [m for m in track if all(apart(m, f) > 0.03 for f in fixed)]
+
+
 def track_pointer(pictures, mask=None) -> dict:
     """The pointer's manifest entry. In filmed footage everything moves a little, so minutes
     in which the whole picture keeps changing are left out: no pointer can be told there."""
@@ -1005,6 +1043,7 @@ def track_pointer(pictures, mask=None) -> dict:
 
     moves = [m for m in follow_pointer(counted(), mask)
              if busy.get(int(m[0] // 60), 0) <= POINTER_FILMED * looks[int(m[0] // 60)]]
+    moves = drop_beacons(moves)
     if len(moves) < 5:
         return {"available": False, "reason": "nothing small was seen moving over a resting picture"}
     return {"available": True, "fps": POINTER_FPS, "moves": ";".join(f"{t:g},{x:g},{y:g}" for t, x, y in moves),
@@ -1639,7 +1678,7 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
     notes = []
     if stats["dropped_budget"]:
         notes.append(f"{stats['dropped_budget']} changed frames were left out to fit --max-sheets; "
-                     "the strongest change in each time slot was kept. A frame whose skipped_changes is "
+                     "those on screen for the shortest time went first. A frame whose skipped_changes is "
                      "not zero was followed by changes that are not on the sheets"
                      + (" (the proxy video still has them)." if proxy["available"] else "."))
     if cut_at:

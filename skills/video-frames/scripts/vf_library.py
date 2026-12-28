@@ -35,7 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ytframes import YtFramesError, fmt_ts, parse_ts  # noqa: E402
-from vf_bundle import _segments, load, read_speakers, speaker_label  # noqa: E402
+from vf_bundle import _segments, load, read_speakers, said_in_korean, speaker_label  # noqa: E402
 from vf_study import find_quote, load_study, read_json, save_study, standing, timed_words, turns_meaning  # noqa: E402
 
 SCHEMA = "video-library/1"
@@ -160,10 +160,17 @@ def pieces(lib: dict, only=None, but=None) -> list:
     return out
 
 
+def other_script(term: str, vocabulary: dict, sure: bool = False) -> list:
+    """The same word written in the other script: Feature and its Korean spelling."""
+    return sorted(w for w in vocabulary if is_korean(w) != is_korean(term)
+                  and said_in_korean(*((w, term) if is_korean(w) else (term, w)), sure=sure))[:5]
+
+
 def alike(term: str, vocabulary: dict) -> list:
     """Words of the library spelled nearly like a term that is nowhere in it."""
-    if len(letters_of(term)) < 5:
-        return []
+    other = other_script(term, vocabulary)
+    if other or len(letters_of(term)) < 5:
+        return other
     size = len(letters_of(term))
     same = [w for w in vocabulary if is_korean(w) == is_korean(term) and abs(len(letters_of(w)) - size) <= 3]
     close = difflib.get_close_matches(letters_of(term), {letters_of(w): 1 for w in same}, n=3, cutoff=0.8)
@@ -172,9 +179,10 @@ def alike(term: str, vocabulary: dict) -> list:
 
 
 def search(found: list, wordings: list) -> tuple:
-    """(hits by falling score, {term: spellings tried instead}). A piece is as good as the
+    """(hits by falling score, {term: spellings tried instead}, {term: its spellings in the other script}). A piece is as good as the
     wording that fits it best: the share of that wording's terms in it, rare terms counting more."""
-    vocabulary, instead, hits = None, {}, {}             # instead: {term: []} when nothing is even close
+    vocabulary = {_PARTICLE.sub("", w) if is_korean(w) else w: 1 for p in found for w in re.findall(r"\w+", p["low"])}
+    instead, both, hits = {}, {}, {}                     # instead: {term: []} when nothing is even close
     for wording in wordings:
         weights, tests, lost = [], [], 0
         for term in terms_of(wording):
@@ -182,13 +190,14 @@ def search(found: list, wordings: list) -> tuple:
             where = {i for i, p in enumerate(found) if test.search(p["low"])}
             factor = 1.0
             if not where:
-                if vocabulary is None:
-                    vocabulary = {_PARTICLE.sub("", w) if is_korean(w) else w: 1
-                                  for p in found for w in re.findall(r"\w+", p["low"])}
                 close = instead[term] = alike(term, vocabulary)
                 if close:
                     where = {i for i, p in enumerate(found) if any(re.search(re.escape(c), p["low"]) for c in close)}
                     factor = 0.7
+            else:
+                both[term] = other_script(term, vocabulary, sure=True)
+                for w in both[term]:
+                    where |= {i for i, p in enumerate(found) if w in p["low"]}
             if where:
                 weights.append(math.log(1 + len(found) / (1 + len(where))))
                 tests.append((where, factor))
@@ -209,11 +218,11 @@ def search(found: list, wordings: list) -> tuple:
             for i, p in enumerate(found):
                 if i not in hits and run in re.sub(r"[\W_]+", "", p["low"]):
                     hits[i] = 1.0
-    every = [matcher(t) for w in wordings for t in terms_of(w)]
+    every = [matcher(t) for w in wordings for t in terms_of(w)] + [re.compile(re.escape(x)) for v in both.values() for x in v]
     ranked = [(score + (0.2 if found[i]["how"] == "concept" else 0.0)
                + 0.03 * min(5, sum(len(m.findall(found[i]["low"])) for m in every)), i)
               for i, score in hits.items() if score >= max(0.25, 0.4 * max(hits.values()))]
-    return sorted(ranked, key=lambda h: (-h[0], h[1])), instead
+    return sorted(ranked, key=lambda h: (-h[0], h[1])), instead, both
 
 
 # ------------------------------------------------------------------------- add
@@ -410,11 +419,13 @@ def cmd_find(args) -> int:
     found = pieces(lib, only, but)
     if not any(terms_of(w) for w in args.words):
         raise YtFramesError("give at least one word to look for")
-    ranked, instead = search(found, args.words)
+    ranked, instead, both = search(found, args.words)
     for term, close in instead.items():
         print(f"{term!r} is nowhere in {'this video' if only else 'the videos searched' if but else 'the library'}" + (f"; looked for {', '.join(repr(c) for c in close)} instead" if close else ""))
     tests = [matcher(t) for w in args.words for t in terms_of(w)]
-    tests += [re.compile(re.escape(c)) for close in instead.values() for c in close]
+    tests += [re.compile(re.escape(c)) for close in [*instead.values(), *both.values()] for c in close]
+    if any(both.values()):
+        print("also looked for " + "; ".join(f"{', '.join(v)} ({k})" for k, v in both.items() if v))
     chosen, used = {}, set()
     for _, i in ranked:
         p = found[i]

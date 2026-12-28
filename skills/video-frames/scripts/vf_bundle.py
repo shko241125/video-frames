@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import functools
 import hashlib
 import json
 import os
@@ -463,6 +464,10 @@ def cmd_find(args) -> int:
     for heard, term in manifest["transcript"].get("near") or []:
         near.setdefault(term.casefold(), []).append(heard.casefold())
     spellings = {w: [w] + near.get(w, []) for w in words}
+    spoken = {bare for s in segments for bare in re.findall("[\uac00-\ud7a3]+|[A-Za-z]+", s["text"])}
+    for w in words:                          # Feature finds its Korean spelling, and the other way round
+        same = {said_in_korean(x, w) for x in spoken} if w.isascii() else {x.casefold() for x in spoken if said_in_korean(w, x)}
+        spellings[w] += sorted(same - {""} - set(spellings[w]))
     also = sorted({x for v in spellings.values() for x in v[1:]})
     hits = [s for s in segments if all(any(x in s["text"].casefold() for x in v) for v in spellings.values())]
     if also:
@@ -587,6 +592,120 @@ def split_lines(segments: list) -> list:
     return out
 
 
+# ------------------------------------------------------------------ English terms said in Korean
+
+# A Korean lecture shows "Feature Importance" and says it in Korean sounds. Both spellings are
+# reduced to the same rough sounds: consonants in lower case, vowels as classes. Korean spells
+# loanwords by rule (never a tense consonant, only seven final ones), which tells most
+# ordinary Korean words apart.
+_KO_FIRST = ("g", None, "n", "d", None, "l", "m", "b", None, "s", None, "", "j", None, "c", "k", "t", "p", "h")
+_KO_LAST = {0: "", 1: "K", 4: "n", 8: "l", 16: "m", 17: "B", 19: "T", 21: "N"}
+_KO_VOWEL = "AEAEOEOEOAEEOUOEUU II"
+_EN_SOUNDS = [(r"[ts]ion", "sOn"), (r"ture", "cO"), (r"tch|ch", "c"), (r"dge", "j"), (r"sh", "s"), (r"th", "z"),
+              (r"ph", "p"), (r"ck|qu|q", "k"), (r"x", "ks"), (r"ght", "t"), (r"gh", ""), (r"wh?", ""), (r"ng", "N"),
+              (r"age$", "Ej"), (r"sign", "jAn"), (r"es?$|(?<=[^aeiou])ed$", ""), (r"y", "I"), (r"c(?=[eiy])", "s"),
+              (r"g(?=[eiy])", "y"), (r"[ck]", "k"), (r"g", "g"), (r"[jz]", "j"), (r"[pf]", "p"), (r"[bv]", "b"),
+              (r"t", "t"), (r"d", "d"), (r"(?<=[aeiou])s(?=[aeiou])", "z"), (r"s", "s"), (r"l", "l"),
+              (r"r(?=[aeiouy])", "l"), (r"m", "m"), (r"n", "n"), (r"h(?=[aeiouy])", "h"), (r"ee|ea|ie|ei", "e"),
+              (r"oo|ou|ow|au|aw", "o"), (r"ai|ay", "a"), (r"([aeiou])", None), (r".", "")]
+_EN_RX = re.compile("|".join(f"(?P<r{i}>{a})" for i, (a, _) in enumerate(_EN_SOUNDS)))
+_ALSO = {"K": "kg", "B": "pb", "T": "tds", "N": "n", "a": "AEOI", "e": "EIO", "i": "IAO", "o": "OUA", "u": "UOI",
+         "z": "sdj", "y": "gj"}
+_CLOSE = {frozenset(p) for p in ("gk", "bp", "dt", "sj", "ct", "jc", "sT", "sc")}
+_VOWELS = frozenset("AEIOUaeiou")
+_KO_ENDING = re.compile(r"(?:\uc774\ub77c\ub294|\ub77c\ub294|\uc774\ub77c\uace0|\ub77c\uace0|\uc774\ub77c\ub4e0\uc9c0|\ub77c\ub4e0\uc9c0|"
+                        r"\uc5d0\uc11c\ub294|\uc5d0\uc11c|\uc5d0\ub294|\uc5d0\ub3c4|\uc73c\ub85c|\ub4e4\uc744|\ub4e4\uc774|\ub4e4\uc740|\ub4e4\uc758|\ub4e4|"
+                        r"\ud558\uace0|\uae4c\uc9c0|\ubd80\ud130|\ucc98\ub7fc|\ubcf4\ub2e4|\uc774\ub098|\uc778\ub370\uc694|\uc785\ub2c8\ub2e4|\uc774\uc8e0|\uc8e0|"
+                        r"\uc774\uace0|\uc774\ub2e4|[\ub85c\ub97c\uc744\uc774\uac00\uc740\ub294\uc758\uc5d0\uc640\uacfc\ub3c4\ub9cc\ub098\ub780])$")
+
+
+@functools.lru_cache(maxsize=20000)
+def ko_stems(word: str) -> list:
+    """A Korean word, then the same without its last one or two particles."""
+    out = [word]
+    for _ in range(2):
+        short = _KO_ENDING.sub("", out[-1])
+        if len(short) < 2 or short == out[-1]:
+            break
+        out.append(short)
+    return out
+
+
+@functools.lru_cache(maxsize=20000)
+def _ko_sound(word: str):
+    """The rough sounds of a Korean spelling, or None when it cannot be a loanword."""
+    out = ""
+    for ch in word:
+        k = ord(ch) - 0xAC00
+        if not 0 <= k < 11172 or _KO_FIRST[k // 588] is None or k % 28 not in _KO_LAST:
+            return None
+        out += _KO_FIRST[k // 588] + _KO_VOWEL[k % 588 // 28].strip() + _KO_LAST[k % 28]
+    return re.sub(r"(.)\1+", r"\1", out)
+
+
+@functools.lru_cache(maxsize=2000)
+def _en_sound(word: str) -> str:
+    def one(m):
+        sound = _EN_SOUNDS[int(m.lastgroup[1:])][1]
+        return m.group(0) if sound is None else sound
+    out = re.sub(r"(.)\1+", r"\1", _EN_RX.sub(one, word.lower()))
+    return out + "I" if out[-1:] in ("j", "c") else out
+
+
+def _likeness(ko: str, en: str) -> float:
+    def alone(x):
+        return 0.35 if x in _VOWELS else 1.0
+
+    def pair(x, y):
+        if x == y or y in _ALSO.get(x, "") or x in _ALSO.get(y, ""):
+            return 0.0
+        if (x in _VOWELS) != (y in _VOWELS):
+            return 2.0
+        return 0.5 if x in _VOWELS or frozenset((x, y)) in _CLOSE else 1.0
+    row = [0.0]
+    for y in en:
+        row.append(row[-1] + alone(y))
+    for x in ko:
+        new = [row[0] + alone(x)]
+        for j, y in enumerate(en, 1):
+            new.append(min(row[j] + alone(x), new[-1] + alone(y), row[j - 1] + pair(x, y)))
+        row = new
+    return 1 - row[-1] / (0.7 * max(len(ko), len(en), 1))
+
+
+def said_in_korean(korean: str, latin: str, sure: bool = False) -> str:
+    """The part of a Korean word that sounds like the Latin-script word, or "". With sure,
+    short sounds are refused: they also fit ordinary Korean words."""
+    if not re.fullmatch("[\uac00-\ud7a3]{2,20}", korean) or not re.fullmatch("[A-Za-z]{4,30}", latin):
+        return ""
+    if sure and korean in ("\ubcf4\ud1b5", "\ubcf4\uc2e4"):      # "usually" and "will see", not button and visual
+        return ""
+    en = _en_sound(latin)
+    hard = sum(x not in _VOWELS for x in en)
+    if hard < 2 or (sure and hard < 3):
+        return ""
+    best = (0.0, "")
+    for stem in ko_stems(korean):
+        ko = _ko_sound(stem)
+        if not ko or abs(sum(x not in _VOWELS for x in ko) - hard) > 0.2 * max(len(ko), len(en)):
+            continue                         # too different in length to reach the mark below
+        like = _likeness(ko, en)
+        if like >= max(best[0], 0.95 if hard < 3 else 0.8 if len(stem) > 3 else 0.85):
+            best = (like, stem)
+    return best[1]
+
+
+def latin_words(text: str) -> list:
+    """The Latin-script words of a name: CloudBlobClient, sign_in and "Feature Importance" alike."""
+    return re.findall(r"[A-Z]?[a-z]+|[A-Z]{2,}(?![a-z])", text)
+
+
+def _letters(word: str) -> str:
+    """Korean syllables as their letters, so that one wrong vowel is one difference."""
+    import unicodedata
+    return unicodedata.normalize("NFD", word)
+
+
 def near_misses(segments: list, terms: list) -> list:
     """[(heard, term, times)]: words that look like an on-screen term but are not it.
     Only reported, never corrected: the speaker may have meant the other word."""
@@ -598,14 +717,28 @@ def near_misses(segments: list, terms: list) -> list:
     # a capital at the start of a line ("More") says nothing about the word being a name
     for word in (w[1].lower() if n == 0 and w[1].istitle() else w[1] for s in segments for n, w in enumerate(s["w"])):
         bare = re.sub(r"^\W+|\W+$", "", re.sub(r"['\u2019]s\b", "", word))
-        if len(bare) >= 4:
+        korean = re.fullmatch("[\uac00-\ud7a3]+", bare)
+        if korean:                           # without its particles: they are no misspelling
+            bare = ko_stems(bare)[-1]
+        if len(bare) >= (3 if korean else 4):
             counts[bare] = counts.get(bare, 0) + 1
     found = []
     for bare, times in counts.items():
         low = bare.casefold()
         if low in known or any(low.startswith(k) or k.startswith(low) for k in known):
             continue
-        best = difflib.get_close_matches(low, known, n=1, cutoff=0.72)
+        if re.fullmatch("[\uac00-\ud7a3]+", low):
+            if any(low in k or k in low for k in known):
+                continue                     # part of the term, or a compound with it
+            letters = {_letters(k): k for k in known if re.search("[\uac00-\ud7a3]", k)}
+            best = [letters[x] for x in difflib.get_close_matches(_letters(low), letters, n=1, cutoff=0.8)]
+        elif re.search("[\uac00-\ud7a3]", low):  # half Latin, half Korean: a name it could not spell
+            latin, korean = re.match("([a-z]*)(.*)", low).groups()
+            sound = next((x for x in map(_ko_sound, reversed(ko_stems(korean))) if x), None)
+            best = [k for k in known if sound and latin and k.isalpha() and k.isascii()
+                    and _likeness(latin + sound, _en_sound(k)) >= 0.75][:1]
+        else:
+            best = difflib.get_close_matches(low, known, n=1, cutoff=0.72)
         # an ordinary word ("files") is no mishearing of a name ("Liles")
         if best and not (bare.isascii() and bare.islower() and not known[best[0]].islower()):
             found.append((bare, known[best[0]], times))
@@ -646,6 +779,17 @@ def quiet_vad() -> None:
     inner.get_speech_timestamps = quieter
 
 
+def word_gaps(segments: list, total: float, longest: float = 5.0) -> list:
+    """[(start, end)] of the stretches of at least longest seconds without a word."""
+    said = sorted((w[0], min(end, w[0] + 1.5)) for s in segments for w, end in zip(s["w"], s["ends"]))
+    gaps, at = [], 0.0
+    for a, b in said + [(total, total)]:
+        if a - at >= longest:
+            gaps.append((at, a))
+        at = max(at, b)
+    return gaps
+
+
 def wordless(segments: list, samples, longest: float = 5.0) -> list:
     """[(start, end)] of the stretches that are not quiet and yet have no words."""
     import numpy as np
@@ -654,10 +798,102 @@ def wordless(segments: list, samples, longest: float = 5.0) -> list:
         return []
     db = 20 * np.log10(np.sqrt((samples[:n * 1600].reshape(n, 1600) ** 2).mean(1)) + 1e-6)
     loud = np.convolve(db, np.ones(10) / 10, mode="same") > np.percentile(db, 95) - 20
-    for seg in segments:
-        loud[max(0, int(seg["t"] * 10) - 5):int((seg["t"] + seg["d"]) * 10) + 6] = False
-    edges = np.flatnonzero(np.diff(np.concatenate([[False], loud, [False]]).astype(int)))
+    free = np.zeros(n, dtype=bool)
+    for a, b in word_gaps(segments, n / 10, longest):
+        free[int(a * 10) + 5:max(0, int(b * 10) - 5)] = True
+    edges = np.flatnonzero(np.diff(np.concatenate([[False], loud & free, [False]]).astype(int)))
     return [(a / 10, b / 10) for a, b in zip(edges[::2], edges[1::2]) if (b - a) / 10 >= longest]
+
+
+# What the recognizer is known to make up for music and noise: the ends of the videos it learned from
+_MADE_UP = re.compile("\uc2dc\uccad\ud574 ?\uc8fc\uc154\uc11c|\uad6c\ub3c5|\uc88b\uc544\uc694|\ub2e4\uc74c ?\uc601\uc0c1|\uc790\ub9c9|"
+                      "MBC|KBS|SBS|for watching|subscribe|subtitles|amara", re.I)
+
+
+def without_echoes(segments: list) -> tuple:
+    """(segments, lines left out): the same line six times or more in half a minute, or one word
+    six times or more filling half a line, is mostly the recognizer stuck on weak speech, often
+    with a hint term. Garbled lines in between go too.
+    The second try then reads the span again without hints. (Four times would be too few:
+    one speaker really said a catchphrase four times in nine seconds.)"""
+    def bare(text):
+        return re.sub(r"[\W_]+", "", text.replace("(?)", "")).casefold()
+    times = {}
+    for seg in segments:
+        if len(bare(seg["text"])) >= 6:
+            times.setdefault(bare(seg["text"]), []).append(seg["t"])
+    spans = []                                           # (start, end, the repeated text)
+    for text, ts in times.items():
+        ts.sort()
+        inside = [k for k in range(len(ts) - 5) if ts[k + 5] - ts[k] <= 30]
+        if inside:
+            spans.append((ts[inside[0]], ts[inside[-1] + 5], text))
+
+    for seg in segments:
+        words = [bare(w) for w in seg["text"].split() if bare(w)]
+        most = max(map(words.count, set(words)), default=0)
+        if most >= 6 and most >= 0.5 * len(words):
+            spans.append((seg["t"], seg["t"] + seg["d"], bare(seg["text"])))
+
+    def echo(seg):
+        sure = [w[2] for w in seg["w"]]
+        weak = not sure or sum(sure) / len(sure) < 0.5
+        return any(a - 5 <= seg["t"] <= b + 5 and (text == bare(seg["text"]) or weak) for a, b, text in spans)
+    out = [s for s in segments if spans and echo(s)]
+    return [s for s in segments if s not in out], out
+
+
+def second_try(model, samples, segments: list, lang) -> tuple:
+    """Lines for the stretches the first pass went over without a word although the speech
+    detector hears someone: (lines, stretches that gave some, stretches tried).
+
+    The recognizer reads 30 s at a time. Where a loud speaker is followed by a quiet one, a
+    question from the back of the room, it tends to stop after the loud one. Alone, the
+    stretch is read. No hint this time: on weak speech it would only invite its own words."""
+    from faster_whisper import transcribe as inner
+    rate = 16000
+    heard = [(s["start"] / rate, s["end"] / rate) for s in inner.get_speech_timestamps(samples)]
+    lines, hits, tried = [], [], []
+    for a, b in word_gaps(segments, len(samples) / rate):
+        if sum(max(0.0, min(b, y) - max(a, x)) for x, y in heard) < 3.0:
+            continue
+        tried.append((a, b))
+        found, _ = model.transcribe(samples[int(a * rate):int(b * rate)], language=lang, beam_size=5,
+                                    word_timestamps=True, vad_filter=True, condition_on_previous_text=False)
+        got = 0
+        for seg in found:
+            item = asr_segment(seg)
+            sure = [w[2] for w in item["w"]]
+            if len(sure) < 2 or sum(sure) / len(sure) < 0.5 or _MADE_UP.search(item["text"]):
+                continue
+            for w in item["w"]:
+                w[0] = round(w[0] + a, 2)
+            item["t"], item["ends"] = round(item["t"] + a, 2), [e + a for e in item["ends"]]
+            lines.append(item)
+            got += 1
+        if got:
+            hits.append((a, b))
+    return lines, hits, tried
+
+
+def untimed(segments: list) -> list:
+    """Lines whose words could not be placed in the sound carry no confidence either, and are
+    often a garbled double of their neighbours: left out where other lines cover half of
+    their time, else marked "(?)" as a whole."""
+    timed = [(seg["w"][0][0], max(seg["ends"])) for seg in segments if seg["w"]]
+    kept = []
+    for seg in segments:
+        if not seg["w"]:
+            a, b = seg["t"], seg["t"] + max(seg["d"], 0.1)
+            covered, at = 0.0, a
+            for x, y in sorted(timed):
+                covered += max(0.0, min(b, y) - max(at, x))
+                at = max(at, min(b, y))
+            if covered >= 0.5 * (b - a):
+                continue
+            seg["text"] += "(?)"
+        kept.append(seg)
+    return kept
 
 
 def cmd_transcribe(args) -> int:
@@ -721,6 +957,23 @@ def cmd_transcribe(args) -> int:
                 print(f"  ... {fmt_ts(base + first + told)}", flush=True)
     except ValueError as exc:
         raise YtFramesError(f"the recognizer refused the request: {str(exc)[:300]}") from None
+    segments, echoes = without_echoes(segments)
+    more, hits, _ = second_try(model, samples, segments, info.language)
+    if more:
+        segments = sorted(segments + more, key=lambda s: s["t"])
+        print(f"went back to {len(hits)} stretch(es) that the first pass had left without words and read {len(more)} more "
+              f"line(s): {', '.join(fmt_ts(a + base + first) + ' - ' + fmt_ts(b + base + first) for a, b in hits[:8])}"
+              f"{' ...' if len(hits) > 8 else ''}. Often another, quieter speaker")
+    if echoes:                                           # nothing better was read there: they stay, marked
+        again = [s for s in echoes if not any(a <= s["t"] <= b for a, b in hits)]
+        for seg in again:
+            seg["text"] += "" if seg["text"].endswith("(?)") else "(?)"
+            for word in seg["w"]:
+                word[2] = min(word[2], 0.1)
+        segments = sorted(segments + again, key=lambda s: s["t"])
+        print(f"{len(echoes)} line(s) between {fmt_ts(min(s['t'] for s in echoes) + base + first)} and {fmt_ts(max(s['t'] for s in echoes) + base + first)} "
+              f"were the recognizer repeating itself: {len(echoes) - len(again)} replaced, {len(again)} kept and marked (?)")
+    segments = untimed(segments)
     missing = wordless(segments, samples)
     snap_to_sound(segments, samples)
     segments = split_lines(segments)
@@ -744,6 +997,15 @@ def cmd_transcribe(args) -> int:
     print(f"{len(segments)} lines, language {info.language}, {unsure} low-confidence word(s) marked (?)")
     heard = "".join(s["text"] for s in segments).replace("(?)", "").replace(" ", "").casefold()
     unheard = [t for t in terms if t.replace(" ", "").casefold() not in heard]
+    spoken = {re.sub(r"^\W+|\W+$", "", w[1]) for s in segments for w in s["w"]}
+    korean = {}                              # {(Korean spelling, word of a term)}: the same word in both scripts
+    for word in {p.casefold(): p for t in unheard for p in latin_words(t)}.values():
+        for stem in {said_in_korean(x, word, sure=True) for x in spoken} - {""}:
+            korean.setdefault(word, set()).add(stem)
+    if korean:
+        print("terms on screen that seem to be said in Korean: "
+              + ", ".join(f"{'/'.join(sorted(v))} = {k}?" for k, v in sorted(korean.items())[:20]))
+    unheard = [t for t in unheard if not (latin_words(t) and all(p.casefold() in heard or p.casefold() in {k.casefold() for k in korean} for p in latin_words(t)))]
     if unheard:
         print(f"hint terms not found in the speech ({len(unheard)}): {', '.join(unheard[:20])}")
     close = near_misses(segments, terms)

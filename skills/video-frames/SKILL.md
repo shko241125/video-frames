@@ -182,6 +182,17 @@ sentence, and use the on-screen spelling when it fits. `find` with the term also
 finds these; other misspellings it cannot know, so try a neighbouring word when a term
 seems to be missing.
 
+"terms on screen that seem to be said in Korean" pairs both spellings of a term
+("디자이너 = Designer?"). `find` takes either one. It goes by sound, so an ordinary word
+can slip in ("보실 = Visual?"): use the on-screen spelling in notes only where the sentence fits.
+
+"went back to 1 stretch(es) ..." means the first pass had skipped someone, often a quieter
+person asking or answering, and a second one read them. Such lines are less certain. A stretch
+that still has no words is not proof of silence: try it alone with `--start` and `--end`.
+"the recognizer repeating itself" means a hint term or a number came out over and over
+where nobody said it; such lines are replaced or marked (?). On weak sound two runs differ, so when a
+quiet passage matters, transcribe it alone once more and trust what both runs share.
+
 A transcription can turn a sentence round without marking it (a real example:
 "they shouldn't work fine" for "they should work fine"). Before you rest a claim on a
 negation, a number or a comparison, compare it with the slide and, when the
@@ -299,7 +310,8 @@ Decide what matters from the content. When the user asks what the speaker stress
 the first list, with the words that show it, after reading each line in its place; say so
 when there is only one, or none. Keep your own choice of key points apart from it. If you
 pass the map on, say what it measures.
-Korean phrases are listed but were not tested on a real lecture.
+On eight lectures in Korean 29 of 33 listed lines were right (two thirds before the rules were
+adjusted on them, so expect less). A lecture whose topic is importance itself gives more wrong ones.
 
 ### Who speaks, and sounds that are not speech
 

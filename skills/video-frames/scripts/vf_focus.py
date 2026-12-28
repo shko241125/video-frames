@@ -74,6 +74,8 @@ def pointing_words(words: list) -> list:
             strength = 1 if after in _THAT_ONE or ends or shown else 0
         elif w == "that's" and after == "it":
             strength = 1
+        elif w == "\ubcf4\uc2dc\uba74" and re.match("[\ub418\ub41c\ub420\ub429\ub3fc]", after) or re.search("\ubfd0\ub9cc|\ubfd0(?:\uc774|$)", w):
+            strength = 0                     # "you may take it that ...", "not only this": nothing is shown
         elif _KO_STRONG.match(w):
             strength = 2
         elif w in _KO_THIS and re.match(_KO_NOUN, after):
@@ -330,7 +332,12 @@ CUES = [
                 r"takeaway|insight)|\bthe point is\b|\bmain (?:point|idea|thing)|\bremember\b|\bdon'?t forget\b|\bkeep in mind\b|"
                 r"\bin (?:other words|summary|short|conclusion)\b|\bto sum(?:marize| up)\b|\bas a summary\b|\btake ?away\b|"
                 r"\bwhat i want (?:you )?to (?:say|show|see|know|remember)\b|\bnote that\b|\bon the (?:exam|test)\b", re.I)),
-    (re.compile(r"중요|핵심|요점|(?<![가-힣])포인트|결론|기억하|외우|외워|잊지|반드시|(?<![가-힣])꼭(?![가-힣])|(?<![가-힣])주의|시험에|시험 ?문제|정리하(?:면|자면)|요약하|다시 말해|다시 한번|"
+    # Only where the speaker says of something that it matters: a lecture on feature importance has the word in
+    # every other line. The intensifier belongs to the phrase, so the habit rule cannot drop "most important".
+    (re.compile(r"(?:(?:가장|제일|상당히|굉장히|매우|아주|정말|진짜|특히|무엇보다|엄청|너무|더|되게) ?)?중요(?:합니다|하겠|하죠|하다(?!(?:라|이라)?고 ?(?:봤|보|판단|생각))|한데|해요|하구요|하고요|하니까|하거든|"
+                r"한 ?(?:문제|이슈|포인트|역할|이유|부분|건|것[은이]|게 |요소|개념|점|내용|얘기|특징|팩터|질문|측면|사항|단계)|하고 [가-힣]+적|한 (?:[가-힣]+ ){0,2}[가-힣]+(?:입니다|이죠|이에요|예요))|핵심|요점|"
+                r"(?<!체크 )(?<!데이터 )(?<![가-힣])포인트|결론(?!을 내)|기억하(?!시[지죠는])|알아 ?두(?:셔야|어야|시면 좋|세요)|유의하|외우|외워|잊지|반드시|(?<![가-힣])꼭(?![가-힣])(?!.{0,14}(?:않|안 |없|아니))|"
+                r"(?<![가-힣])주의(?!를 기울|력)|시험에|시험 ?문제|정리하(?:면|자면)|요약하|다시 말해|다시 한번 ?(?:말씀|강조|말하|정리|짚)|"
                 r"한마디로|강조|명심")),
 ]
 _STOP = set("the a an and or of to in on for is are was were be been it its that this these those we you i he she they "
