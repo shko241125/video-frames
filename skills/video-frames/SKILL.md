@@ -143,6 +143,9 @@ seconds after it was written. To see the writing itself or a gesture, `strip` th
 before `t`; `point` draws the whole picture, look for the hand. Handwriting is easy to misread:
 open the frame full size, and check a symbol against what is said (the voice names "lambda",
 the board shows the letter).
+An hour of lecture with a camera that swings between two boards has more pieces of writing than
+20 sheets hold: when many tiles say `not shown`, `strip` those spans, or ask for a rerun in
+halves with `--start` and `--end` if every step matters.
 Subtitles burned into such a picture change too fast to be kept: read them with `strip`, or ask
 for a rerun with `--no-board`, which the user should also try when the note is wrong.
 
@@ -167,7 +170,8 @@ You are the one who can read the screen, so give the recognizer what you read:
 2. Run it. It needs `pip install faster-whisper` (your own sandbox is fine; on
    the user's computer ask first) and downloads the model from huggingface.co
    once. On a CPU it can take a good part of the video's length, so run it in the
-   background for anything over a few minutes:
+   background for anything over a few minutes. It saves every five minutes of sound: when it
+   was cut off, the same command goes on from there:
 
    ```
    python3 -I scripts/vf_bundle.py transcribe <dir> --terms terms.txt --lang ko

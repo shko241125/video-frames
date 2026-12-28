@@ -33,7 +33,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-__version__ = "3.4.3"
+__version__ = "3.4.4"
 SCHEMA = "video-frames/3"
 
 # Change detection compares two grayscale thumbnails of each frame: a coarse one
@@ -63,10 +63,12 @@ BOARD_W, BOARD_H, BOARD_CELL = 512, 288, 16      # looked at in cells of 16 x 16
 BOARD_DELTA = 14         # a pixel counts as changed when it moves by more than this
 BOARD_SHARE = 5          # a cell counts as changed when more than this many of its 256 pixels do
 BOARD_HOLD = 4.0         # what rests for this many seconds is on the board
-BOARD_PASSING = 25.0     # what covered a cell for less than this, and then the old content is back, was the person
+BOARD_PASSING = 45.0     # ... but what is gone again before this many seconds was the person standing still
+BOARD_VIEW = 0.1         # unless this share of the picture came or went with it: a page turned or the camera moved
 BOARD_PAUSE = 3.0        # new writing is shown once the writer has paused this long ...
 BOARD_MUCH = 0.12        # ... or, this long after it began, once this share of the picture is new
 BOARD_LONG = 8.0
+BOARD_GAP = 4            # with nothing new, a frame every so many times --max-gap: the board is on the tile before
 BOARD_BUSY = 0.5         # looked for when the usual rule finds more than this share of the seconds changed
 BOARD_REST = 0.7         # and it is a board when this share of the picture rests from one second to the next
 BOARD_CUTS = 3.0         # and the camera jumps or swings less often than this per minute
@@ -79,6 +81,7 @@ PRESETS = {
 }
 PROXY_NAME = "proxy.mp4"
 PROXY_TRIES = [("libx264", 360, ["-preset", "veryfast", "-crf", "30"]),
+               ("libx264", 360, ["-preset", "veryfast", "-crf", "39"]),     # an hour of lecture: still sharper than 240p
                ("libx264", 240, ["-preset", "veryfast", "-crf", "34"]),
                ("mpeg4", 360, ["-q:v", "7"]),
                ("mpeg4", 240, ["-q:v", "11"])]
@@ -912,16 +915,18 @@ def select_frames(times: list, sigs: list, threshold: float, max_gap: float, bud
 # --------------------------------------------------------------------------- board
 
 def board_picture(path: Path):
+    """In colour: a pale green mark on a pale blue board is no darker than the board."""
     from PIL import Image, ImageFilter
     with Image.open(path) as im:
-        im.draft("L", (BOARD_W, BOARD_H))
-        return im.convert("L").resize((BOARD_W, BOARD_H), Image.BOX).filter(ImageFilter.BoxBlur(1))
+        im.draft("RGB", (BOARD_W, BOARD_H))
+        return im.convert("RGB").resize((BOARD_W, BOARD_H), Image.BOX).filter(ImageFilter.BoxBlur(1))
 
 
 def _board_cells(a, b) -> bytes:
     """One byte per cell: not 0 where two pictures differ."""
     from PIL import Image, ImageChops
-    diff = ImageChops.difference(a, b).point(lambda v: 255 if v > BOARD_DELTA else 0)
+    red, green, blue = ImageChops.difference(a, b).split()
+    diff = ImageChops.lighter(ImageChops.lighter(red, green), blue).point([0] * (BOARD_DELTA + 1) + [255] * (255 - BOARD_DELTA))
     small = diff.resize((BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL), Image.BOX)
     return small.point(lambda v: 255 if v > BOARD_SHARE * 255 / BOARD_CELL ** 2 else 0).tobytes()
 
@@ -931,16 +936,19 @@ def read_board(pictures, step: float) -> dict:
 
     For every cell the content that last rested for BOARD_HOLD seconds is remembered. A
     person passing by never rests, so the memory keeps the writing behind them. Someone
-    who does stand still is taken for writing at first; when the old content is back soon
-    after, that is undone.
+    who does stand still is taken for writing at first; when that is gone again within
+    BOARD_PASSING seconds, it is undone and those seconds count as covered.
     Returns {"new": {cell: [ticks at which it got new content]}, "covered": [cells that
-    differ from the board, per tick], "rest": [share of the picture at rest, per tick]}."""
+    differ from the board, per tick], "blank": {(tick, cell) of new content that is empty},
+    "rest": [share of the picture at rest, per tick]}."""
     from PIL import Image
     cols, rows = BOARD_W // BOARD_CELL, BOARD_H // BOARD_CELL
     count, hold = cols * rows, max(1, round(BOARD_HOLD / step) - 1)
     new = {k: [] for k in range(count)}
     covered, rest, still, known = [], [], [0] * count, bytearray(count)
+    since, seen, many = [0] * count, [0] * count, []     # per cell: its content came, was last seen; per tick: cells renewed
     board = older = before = None
+    blank = set()                                        # (tick, cell) of new content without any mark: wiped, or uncovered
 
     def put(target, picture, cells):
         flat = bytearray(count)
@@ -951,8 +959,9 @@ def read_board(pictures, step: float) -> dict:
     for i, picture in enumerate(pictures):
         if board is None:
             board, older, before = picture.copy(), picture.copy(), picture
-            covered.append(bytes(count))
+            covered.append(bytearray(count))
             rest.append(1.0)
+            many.append(0)
             continue
         moved = _board_cells(before, picture)
         before = picture
@@ -960,24 +969,35 @@ def read_board(pictures, step: float) -> dict:
         rest.append(moved.count(0) / count)
         off = _board_cells(board, picture)
         ready = [k for k in range(count) if still[k] >= hold and (off[k] or not known[k])]
+        fresh = [k for k in ready if known[k] and off[k]]
+        many.append(len(fresh))
         if ready:
-            fresh = [k for k in ready if known[k] and off[k]]
-            if fresh:
-                was = _board_cells(older, picture)
-                back = [k for k in fresh if not was[k] and new[k] and (i - new[k][-1]) * step <= BOARD_PASSING]
-                gone = set(back)
-                for k in back:
+            brief, turned = set(), sum(many[-3:]) >= BOARD_VIEW * count
+            flat = _board_cells(picture.resize((cols, rows), Image.BOX).resize(picture.size, Image.NEAREST), picture)
+            for k in fresh:                              # what this cell showed until now: was it there for good?
+                a = since[k]
+                if new[k] and new[k][-1] == a and (seen[k] - a) * step < (BOARD_PASSING if not turned else BOARD_HOLD) \
+                        and sum(many[max(0, a - 1):a + 2]) < BOARD_VIEW * count:
+                    brief.add(k)
                     new[k].pop()
-                written = [k for k in fresh if k not in gone]
-                put(older, board, written)
-                for k in written:
-                    new[k].append(i)
+                    for j in range(max(0, a - hold), i):
+                        covered[j][k] = 255
+            put(older, board, [k for k in fresh if k not in brief])
             put(board, picture, ready)
+            was = _board_cells(older, picture) if brief else bytes(count)
+            for k in fresh:
+                if k not in brief or was[k]:             # else the old content is back
+                    new[k].append(i)
+                    if not flat[k]:
+                        blank.add((i, k))
             for k in ready:
-                known[k] = 1
+                known[k], since[k] = 1, i
             off = _board_cells(board, picture)
-        covered.append(off)
-    return {"new": new, "covered": covered, "rest": rest}
+        for k in range(count):
+            if not off[k]:
+                seen[k] = i
+        covered.append(bytearray(off))
+    return {"new": new, "blank": blank, "covered": covered, "rest": rest}
 
 
 def is_board(rest: list, step: float) -> bool:
@@ -985,6 +1005,46 @@ def is_board(rest: list, step: float) -> bool:
         return False
     cuts = sum(1 for i in range(1, len(rest)) if rest[i] < 0.5 <= rest[i - 1])
     return sorted(rest[1:])[(len(rest) - 1) // 4] >= BOARD_REST and cuts * 60.0 / (len(rest) * step) <= BOARD_CUTS
+
+
+def _fit_board(kept: list, board: dict, budget: int, step: float) -> list:
+    """Leave out frames until the budget is met, each time the one whose writing the others show best.
+
+    The cost is the number of cells with writing that no other kept frame shows uncovered, and,
+    ten times lighter, the cells it has over the frame before it, times the seconds it stands for."""
+    from bisect import bisect_right
+    from collections import Counter
+
+    def shows(i):
+        out = set()
+        for k, ticks in board["new"].items():
+            if not board["covered"][i][k]:
+                at = bisect_right(ticks, i)
+                mark = (ticks[at - 1] if at else 0, k)
+                if mark not in board["blank"]:
+                    out.add(mark)
+        return out
+
+    marks = [shows(item["i"]) for item in kept]
+    owners = {}
+    for m, own in enumerate(marks):
+        for mark in own:
+            owners.setdefault(mark, set()).add(m)
+    alone = [sum(1 for mark in own if len(owners[mark]) == 1) for own in marks]
+    left = list(range(len(kept)))
+    more = [0] + [len(marks[m] - marks[m - 1]) for m in range(1, len(kept))]      # cells it has over the one before it
+    while len(left) > max(1, budget):
+        ends = [kept[m]["i"] for m in left[1:]] + [len(board["covered"])]
+        at = min(range(1, len(left)), key=lambda n: (
+            alone[left[n]] + 0.05 * more[left[n]] * min(60.0, (ends[n] - kept[left[n]]["i"]) * step), n))
+        m = left.pop(at)
+        for mark in marks[m]:
+            owners[mark].discard(m)
+            if len(owners[mark]) == 1:
+                alone[next(iter(owners[mark]))] += 1
+        if at < len(left):
+            more[left[at]] = len(marks[left[at]] - marks[left[at - 1]])
+    return [kept[m] for m in left]
 
 
 def select_board_frames(times: list, board: dict, max_gap: float, budget: int):
@@ -997,20 +1057,24 @@ def select_board_frames(times: list, board: dict, max_gap: float, budget: int):
     for k, ticks in board["new"].items():
         for i in ticks:
             at[i].append(k)
-    hold, pause = max(1, round(BOARD_HOLD / step) - 1), max(1, round(BOARD_PAUSE / step))
-    events, cells, first, quiet = [(0, 0, set())], set(), None, 0        # (first tick, last tick, cells)
+    hold, pause, max_gap = max(1, round(BOARD_HOLD / step) - 1), max(1, round(BOARD_PAUSE / step)), max_gap * BOARD_GAP
+    events, cells, empty, first, quiet = [(0, 0, set())], set(), set(), None, 0        # (first tick, last tick, cells)
     for i in range(1, n):
         if at[i]:
             first = i if first is None else first
             cells |= set(at[i])
+            empty = {k for k in empty if k not in at[i]} | {k for k in at[i] if (i, k) in board["blank"]}
             quiet = 0
         elif cells:
             quiet += 1
         if cells and (quiet >= pause or i == n - 1
                       or (len(cells) >= BOARD_MUCH * cols * rows and (i - first) * step >= BOARD_LONG)):
-            if len(cells) >= 2:                          # one cell alone is noise
-                events.append((first, i - quiet, cells))
-            cells, first, quiet = set(), None, 0
+            marks = cells - empty
+            # one cell alone is noise, and empty board that comes into sight is no writing
+            if len(cells) >= BOARD_VIEW * cols * rows \
+                    or any(k + d in marks for k in marks for d in ((1,) if (k + 1) % cols else ()) + (cols,)):
+                events.append((first, i - quiet, marks or cells))
+            cells, empty, first, quiet = set(), set(), None, 0
 
     def least_covered(a, b, wanted):
         return min(range(a, max(a + 1, b)), key=lambda i: (sum(1 for v in board["covered"][i] if v)
@@ -1044,7 +1108,7 @@ def select_board_frames(times: list, board: dict, max_gap: float, budget: int):
                      "reason": "interval", "from": None, "cells": set()})
     candidates = [item["i"] for item in kept if item["reason"] != "interval"]
     if budget and len(kept) > budget:
-        kept = _fit_budget(kept, times, budget)
+        kept = _fit_board(kept, board, budget, step)
     for k, item in enumerate(kept):
         nxt = kept[k + 1]["i"] if k + 1 < len(kept) else n
         item["skipped"] = sum(1 for i in candidates if item["i"] < i < nxt)
@@ -1851,7 +1915,8 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
                      "second in which the board is least covered. Gestures are only in the proxy video.")
     if stats["dropped_budget"]:
         notes.append(f"{stats['dropped_budget']} changed frames were left out to fit --max-sheets; "
-                     "those on screen for the shortest time went first. A frame whose skipped_changes is "
+                     + ("those whose writing other frames show too" if on_board
+                        else "those on screen for the shortest time") + " went first. A frame whose skipped_changes is "
                      "not zero was followed by changes that are not on the sheets"
                      + (" (the proxy video still has them)." if proxy["available"] else "."))
     if cut_at:

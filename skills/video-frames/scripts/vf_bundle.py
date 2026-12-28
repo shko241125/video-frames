@@ -62,6 +62,7 @@ ALLOWED = [
 ]
 ASR_NAME = "asr.json"            # written by `transcribe`; never accepted from an archive
 ASR_TEXT = "asr_by_frame.txt"
+ASR_PART = "asr_unfinished.json"    # what an interrupted transcription had read so far
 SPEAKERS_NAME = "speakers.json"  # written by `vf_sound.py speakers`; never accepted from an archive
 ASR_MODEL = "large-v3-turbo"
 VAD_LEVEL = 0.015                # see quiet_vad
@@ -732,7 +733,7 @@ def near_phrases(segments: list, terms: list) -> list:
             if len(odd) != 1 or got in wanted:
                 continue
             a, b = got[odd[0]], want[odd[0]]
-            if min(len(a), len(b)) >= 3 and not a.startswith(b) and not b.startswith(a) \
+            if min(len(a), len(b)) >= 3 and a not in b and b not in a \
                     and difflib.SequenceMatcher(None, _letters(a), _letters(b)).ratio() >= 0.75:
                 key = (" ".join(got), term)
                 found[key] = found.get(key, 0) + 1
@@ -758,7 +759,7 @@ def near_misses(segments: list, terms: list) -> list:
     found = []
     for bare, times in counts.items():
         low = bare.casefold()
-        if low in known or any(low.startswith(k) or k.startswith(low) for k in known):
+        if low in known or any(low.startswith(k) or k.startswith(low) or low in re.split(r"\W", k) for k in known):
             continue
         if re.fullmatch("[\uac00-\ud7a3]+", low):
             if any(low in k or k in low for k in known):
@@ -845,7 +846,7 @@ _MADE_UP = re.compile("\uc2dc\uccad\ud574 ?\uc8fc\uc154\uc11c|\uad6c\ub3c5|\uc88
 
 def without_echoes(segments: list) -> tuple:
     """(segments, lines left out): the same line six times or more in half a minute, or one word
-    six times or more filling half a line, is mostly the recognizer stuck on weak speech, often
+    or phrase six times or more filling half a line, is mostly the recognizer stuck on weak speech, often
     with a hint term. Garbled lines in between go too.
     The second try then reads the span again without hints. (Four times would be too few:
     one speaker really said a catchphrase four times in nine seconds.)"""
@@ -864,9 +865,25 @@ def without_echoes(segments: list) -> tuple:
 
     for seg in segments:
         words = [bare(w) for w in seg["text"].split() if bare(w)]
-        most = max(map(words.count, set(words)), default=0)
-        if most >= 6 and most >= 0.5 * len(words):
-            spans.append((seg["t"], seg["t"] + seg["d"], bare(seg["text"])))
+        for size in range(1, 5):                         # "Hermitian operator, Hermitian operator, ..." is one of two words
+            phrases = [tuple(words[k:k + size]) for k in range(len(words) - size + 1)]
+            if size == 1:
+                most = max(sorted(set(phrases)), key=phrases.count, default=())
+                often = phrases.count(most)
+            else:                                        # back to back only: "not too hot, not too cold, ..." is speech
+                most, often, runs = (), 0, {}
+                for k, phrase in enumerate(phrases):
+                    runs[k] = 1 + (runs[k - size] if k >= size and phrases[k - size] == phrase else 0)
+                    if runs[k] > often:
+                        most, often = phrase, runs[k]
+            if often >= 6 and size * often >= 0.5 * len(words):
+                a, b, phrase = seg["t"], seg["t"] + seg["d"], "".join(most)
+                for near in sorted(segments, key=lambda x: x["t"]):      # it often goes on in lines of its own
+                    if b < near["t"] <= b + 5 and not bare(near["text"]).replace(phrase, ""):
+                        b = near["t"] + near["d"]
+                        spans.append((near["t"], b, bare(near["text"])))
+                spans.append((a, b, bare(seg["text"])))
+                break
 
     def echo(seg):
         sure = [w[2] for w in seg["w"]]
@@ -929,10 +946,19 @@ def untimed(segments: list) -> list:
     return kept
 
 
+def unfinished(path: Path, key: list) -> list:
+    """The lines an interrupted run of the same transcription saved, or none."""
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        return saved["segments"] if saved["key"] == key and saved["segments"] else []
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
 def cmd_transcribe(args) -> int:
     bundle = Path(args.dir)
     if args.discard:
-        for name in (ASR_NAME, ASR_TEXT):
+        for name in (ASR_NAME, ASR_TEXT, ASR_PART):
             (bundle / name).unlink(missing_ok=True)
         print("removed the transcription; the video's own captions are used again")
         return 0
@@ -977,17 +1003,28 @@ def cmd_transcribe(args) -> int:
     print(f"transcribing {fmt_ts(len(samples) / 16000)} of sound with {args.model}, {len(terms)} hint term(s) ...",
           flush=True)
     quiet_vad()
+    key = [args.model, args.lang, terms, audio["file"], audio["duration"]]
+    segments = [] if partial else unfinished(bundle / ASR_PART, key)
+    done = max(segments[-1]["ends"] or [segments[-1]["t"] + segments[-1]["d"]]) if segments else 0.0
+    if done:
+        print(f"  going on at {fmt_ts(base + done)}, where an earlier run stopped", flush=True)
     try:
-        found, info = model.transcribe(samples, language=lang, hotwords=", ".join(terms) or None, beam_size=5,
+        found, info = model.transcribe(samples[int(done * 16000):], language=lang, hotwords=", ".join(terms) or None, beam_size=5,
                                        word_timestamps=True, vad_filter=True, condition_on_previous_text=False)
-        segments, told = [], 0.0
+        told = done
         for seg in found:
             item = asr_segment(seg)
+            item["t"], item["ends"] = round(item["t"] + done, 2), [e + done for e in item["ends"]]
+            item["w"] = [[round(w[0] + done, 2), *w[1:]] for w in item["w"]]
             if item["text"]:
                 segments.append(item)
-            if seg.end - told >= 300:
-                told = seg.end
+            if seg.end + done - told >= 300:
+                told = seg.end + done
                 print(f"  ... {fmt_ts(base + first + told)}", flush=True)
+                if not partial:
+                    part = bundle / (ASR_PART + ".new")
+                    part.write_text(json.dumps({"key": key, "segments": segments}, ensure_ascii=False), encoding="utf-8")
+                    part.replace(bundle / ASR_PART)
     except ValueError as exc:
         raise YtFramesError(f"the recognizer refused the request: {str(exc)[:300]}") from None
     segments, echoes = without_echoes(segments)
@@ -1053,6 +1090,7 @@ def cmd_transcribe(args) -> int:
     asr = {"model": args.model, "lang": info.language, "terms": terms, "near": [[h, t] for h, t, _ in close],
            "segments": segments}
     (bundle / ASR_NAME).write_text(json.dumps(asr, ensure_ascii=False), encoding="utf-8")
+    (bundle / ASR_PART).unlink(missing_ok=True)
     manifest = load(bundle)
     lines = []
     for sh in manifest["sheets"]:

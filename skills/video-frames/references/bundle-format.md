@@ -148,15 +148,19 @@ is not just a pointer, or when `max_gap` seconds have passed. Around that rule:
    differs, it is passed over, at most 2 ticks in a row. A picture that is its
    own content, even for one tick, is not a step and is kept.
 5. **Board rule** (since 3.4.3, `--no-board` turns it off). When more than half of the seconds
-   count as changed, the picture is looked at again in cells of 16 x 16 pixels at 512 x 288.
+   count as changed, the picture is looked at again in cells of 16 x 16 pixels at 512 x 288, in colour.
    If three quarters of the time at least 70% of the cells rest and the camera jumps at most
-   three times a minute, somebody is moving in front of a board. What rests in a cell for 4 s
-   is the board's content; what hides it for up to 25 s before the same content is back was
-   the person. A frame is kept for each piece of new writing (when the writer pauses for 3 s),
+   three times a minute, somebody is moving in front of a board. This is decided once for the
+   whole range. What rests in a cell for 4 s is taken for the board's content; when it is gone
+   again within 45 s it was the person standing still, unless a tenth of the picture came or went
+   with it (a page turned, the camera moved). Empty board that comes into sight is no writing.
+   So a small mark wiped off within 45 s is not kept either; the proxy shows it. A frame is kept for each piece of new writing (when the writer pauses for 3 s),
    taken at the second, before the next piece, at which the new writing and the board are least
    covered; a second or third one when a part stays hidden. `t` can therefore be some seconds
    after the writing; the frame before it ends (`until`) where the writing began. `changed_box`
-   surrounds the new writing, `score` is its share of the picture, the pointer is not followed.
+   surrounds the new writing or the new page, `score` is its share of the picture, the pointer is not followed.
+   With nothing new a frame is kept every 4 x `max_gap`. Over the budget, the frame goes first
+   whose writing the other kept frames show too.
    Filmed lectures in which the camera follows the speaker all the time do not qualify.
 6. **Scene end.** When a change is kept, the last quiet sample before it is
    also kept if it shows a content-shaped difference (at least 0.05%) from the
@@ -181,7 +185,7 @@ An explicit `--threshold`, `--max-gap`, `--grid` or `--height` overrides the pre
 ## Proxy video
 
 All sampled ticks are encoded in order at one frame per tick (H.264 at 360p,
-falling back to 240p, then MPEG-4) and the first result under `--proxy-mb`
+falling back to 360p at lower quality, 240p, then MPEG-4) and the first result under `--proxy-mb`
 (default 8) is used. Slides and talks cost about 0.5 KB per second; footage
 with motion everywhere costs 7 KB or more, and a long noisy video may not fit,
 in which case `proxy.available` is false and a note says so.
