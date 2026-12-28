@@ -16,3 +16,5 @@ ytframes_out/
 *.opus
 *.wav
 *.pkl
+
+band_*.png
