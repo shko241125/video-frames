@@ -6,7 +6,14 @@
 runtime="${VF_RUNTIME:-$HOME/.local/share/video-frames/3.8.0}"
 export PATH="$runtime/bin:$PATH"
 "$runtime/bin/python" -I -B skills/video-frames/scripts/compare_audio.py \
-  ytframes_out/VIDEO_ID_11 controls/VIDEO_ID_11 --make-muted
+  ytframes_out/VIDEO_ID_11 controls/VIDEO_ID_11 --make-muted --html
+```
+
+`--html`은 원본 분석 폴더에 `compare.html`을 저장한다. 이 페이지에서 ‘화면만’과 ‘+ YouTube 자막’은 같은 원본 플레이어를 음소거한다. 조건을 바꿔도 시각은 그대로 유지된다. 오디오 트랙 자체가 없는 대조군은 대조 폴더의 `review.html`에서 확인한다. 기존 JSON 출력을 유지하며 두 보고서를 아래와 같이 열 수 있다.
+
+```sh
+skills/video-frames/scripts/preview ytframes_out/VIDEO_ID_11/compare.html \
+  ytframes_out/VIDEO_ID_11/review.html controls/VIDEO_ID_11/review.html
 ```
 
 결과의 `partial`과 `speech_status=no_audio_track`은 무음 대조군에서 예상되는 상태다. 원래 영상에서 만든 자동 자막에는 간접적으로 음성 정보가 들어 있다. 화면만으로 알 수 있는 범위를 판단하려면 대조군의 `screen.jsonl`에서 화면 문자와 해당 프레임만 살핀다. 묶음의 시트는 자막을 덧붙일 수 있어 이 용도로 사용하지 않는다.

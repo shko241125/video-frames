@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+runtime="${VF_RUNTIME:-$HOME/.local/share/video-frames/3.8.0}"
+exec "$runtime/bin/python" -I -B -u "$here/vf_preview.py" "$@"

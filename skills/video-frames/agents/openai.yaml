@@ -1,6 +1,6 @@
 interface:
   display_name: "Video Frames"
-  short_description: "YouTube 주소 하나로 1fps 화면·음성·화자·자막을 대조합니다"
+  short_description: "YouTube 주소 하나로 1fps 분석과 원본 속도 재생을 연결합니다"
   default_prompt: "Use $video-frames to analyze this YouTube video locally and show the evidence."
 policy:
   allow_implicit_invocation: true

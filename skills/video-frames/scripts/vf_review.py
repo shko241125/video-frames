@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
+import vf_playback as playback
 from vf_local import read, save, HERE, VERSION
 from vf_compare import Track, flatten, differences, compare_windows, review_ranges, clean, contains
 from vf_bundle import decode_audio
@@ -101,13 +102,13 @@ def speaker_boundaries(segs,owners):
     return found
 
 
-def export_captions(path,subs,duration):
+def caption_cues(subs,duration):
     """Keep the YouTube track separate from speech.srt. Coalesce shared start times."""
     blocks=[]
     for seg in sorted(subs,key=lambda s:s['t']):
         start=max(0,round(seg['t']*1000))
         text=' '.join(seg['text'].split())
-        if not text or start>=duration*1000:
+        if not text or start>=round(duration*1000):
             continue
         end=max(start+1,round((seg['t']+(seg.get('d') or 2))*1000))
         if blocks and start==blocks[-1][0]:
@@ -115,9 +116,16 @@ def export_captions(path,subs,duration):
             blocks[-1][2]+=' '+text
         else:
             blocks.append([start,end,text])
+    for i,block in enumerate(blocks):
+        limit=blocks[i+1][0] if i+1<len(blocks) else round(duration*1000)
+        block[1]=min(block[1],limit)
+    return blocks
+
+
+def export_captions(path,subs,duration):
+    blocks=caption_cues(subs,duration)
     with path.open('w',encoding='utf-8-sig') as out:
-        for n,(start,end,text) in enumerate(blocks,1):
-            stop=min(end,blocks[n][0] if n<len(blocks) else round(duration*1000))
+        for n,(start,stop,text) in enumerate(blocks,1):
             out.write(f"{n}\n{stamp(start/1000)} --> {stamp(stop/1000)}\n{text}\n\n")
     return len(blocks)
 
@@ -125,8 +133,17 @@ def export_captions(path,subs,duration):
 def render(folder,source,summary,rows,chapters,issues,checks,notes):
     template=(HERE.parent/'assets'/'review.html').read_text()
     data=dict(source=source,summary=summary,rows=rows,chapters=chapters,issues=issues,checks=checks,notes=notes)
-    payload=json.dumps(data,ensure_ascii=False,separators=(',',':'),allow_nan=False).replace('<','\\u003c')
-    (folder/'review.html').write_text(template.replace('__DATA__',payload),encoding='utf-8')
+    poster=''
+    if rows:
+        media=playback.prepare(folder)
+        subfile=folder/'bundle/transcript.json'
+        duration=read(folder/'video_check.json')['video_end']
+        cues=caption_cues(read(subfile),duration) if subfile.is_file() else []
+        tracks=playback.timeline(folder,cues,duration)
+        data.update(media=media,tracks=tracks,thumbs=[
+            playback.thumbnail(folder/rows[c['start']]['frame']) for c in chapters])
+        poster=playback.thumbnail(folder/rows[0]['frame'],720)
+    playback.publish(folder/'review.html',template,data,poster)
 
 
 def reports(folder,small):
@@ -237,7 +254,7 @@ def reports(folder,small):
     status='partial' if notes else 'complete'
     save(folder/'report.json',dict(version=VERSION,status=status,source=src,summary=summary,video=film,notes=notes))
     title=re.sub(r'[\r\n<>\[\]]',' ',str(src.get('title') or src['id']))
-    links=['[검토 화면](review.html)','[시간축](timeline.csv)']
+    links=['[검토 화면](review.html)','[재생용 MP4](playback.mp4)','[시간축](timeline.csv)']
     if segs:links.extend(['[원문](speech.txt)','[전사 SRT](speech.srt)'])
     if segs and turns:links.append('[화자별 전사](dialogue.txt)')
     if exported:links.append('[YouTube 자막 SRT](youtube.srt)')

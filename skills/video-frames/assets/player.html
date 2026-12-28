@@ -1,0 +1,13 @@
+<div class="vf-player">
+<video id="movie" src="__MEDIA__" controls playsinline preload="metadata" poster="__POSTER__" aria-label="원본 속도 영상" style="display:block;width:100%;max-height:65vh;aspect-ratio:16/9;object-fit:contain;border-radius:9px;background:#101e24"></video>
+<div style="margin:8px 0;font-size:13px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+<button id="toggle" type="button">재생</button><span id="mediaInfo"></span><a id="full" target="_blank" rel="noopener">분석 프레임 ↗</a>
+<a href="__MEDIA__" download>MP4 ↓</a></div>
+<details style="font-size:13px;margin:3px 0 10px"><summary style="color:inherit;cursor:pointer">재생 상태</summary>
+<output id="health">동영상 확인 중</output></details>
+<div id="reconnect" hidden style="padding:12px;background:#fff1dc;color:#472b18;border-radius:7px;margin-bottom:10px">
+<p id="mediaProblem" role="alert"></p>
+<label>이 보고서의 playback.mp4 연결 <input type="file" id="chooseMedia" accept="video/mp4"></label>
+</div>
+<noscript>이 미리보기에서는 동기화에 JavaScript가 필요합니다. Mac의 로컬 미리보기 주소에서 열어 주세요.</noscript>
+</div>

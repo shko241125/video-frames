@@ -118,17 +118,51 @@ def compare(src, control):
                 metric='Ordered normalized OCR characters matched in [t-4,t+5). Not a speech accuracy metric.')
 
 
+def render_comparison(folder, stats, template=None, output=None, examples=None, initial=0, frame_root=''):
+    """Use the same source clock and timed tracks as the review page."""
+    from html import escape
+    import vf_playback as playback
+    rows = lines(folder/'timeline.jsonl')
+    media = playback.prepare(folder)
+    subfile = folder/'bundle/transcript.json'
+    duration = vf.read(folder/'video_check.json')['video_end']
+    cues = vf_review.caption_cues(vf.read(subfile), duration) if subfile.is_file() else []
+    if examples is None:
+        examples = [[item['evidence'][0], item['caption'],
+                     '교정 후보 · 전사 ‘'+item['asr']+'’ / 자막 ‘'+item['caption']+'’']
+                    for item in vf.read(folder/'candidates.json')[:12]]
+    if template is None:
+        template = (playback.ASSETS/'compare.html').read_text()
+        full = stats['full']
+        summary = (f"동일한 화면 {stats['frames']:,}장 · OCR 후보 {stats['screen_text']:,}장 · "
+                   f"YouTube 자막 {stats['caption_segments']:,}구간 · 원음 전사 {full['words']:,}단어 · "
+                   f"화자 {full['speakers']}명 추정 · 재전사 {stats['recheck_windows']}구간. ")
+        if stats['caption_segments']:
+            summary += f"원음과 자막의 차이 {stats['differences']}건 중 교정 후보는 {stats['candidates']}건입니다."
+        title = vf.read(folder/'report.json')['source'].get('title') or '원음 유무 비교'
+        template = template.replace('__TITLE__', escape(title).replace('_', '&#95;')).replace('__SUMMARY__', summary)
+    data = dict(rows=rows, checks=vf.read(folder/'recheck.json'), proof=examples, media=media,
+                initial=initial, frameRoot=frame_root, tracks=playback.timeline(folder, cues, duration))
+    template = template.replace('__COMPARE__', (playback.ASSETS/'compare.js').read_text())
+    playback.publish(output or folder/'compare.html', template, data,
+                     playback.thumbnail(folder/rows[initial]['frame'], 720))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('full', type=Path)
     parser.add_argument('muted', type=Path)
     parser.add_argument('--make-muted', action='store_true', help='Requires ffmpeg and macOS Vision')
+    parser.add_argument('--html', action='store_true', help='Write compare.html in the full run')
     args = parser.parse_args()
     if args.make_muted:
         check(vf.read(args.full/'report.json')['summary']['words'], 'Full run must have a transcript')
         with redirect_stdout(sys.stderr):
             make_muted(args.full.resolve(),args.muted.resolve())
-    print(json.dumps(compare(args.full,args.muted),ensure_ascii=False,indent=2))
+    stats = compare(args.full, args.muted)
+    if args.html:
+        render_comparison(args.full, stats)
+    print(json.dumps(stats, ensure_ascii=False, indent=2))
 
 
 if __name__ == '__main__':

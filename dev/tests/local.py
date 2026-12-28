@@ -7,6 +7,8 @@ sys.path.insert(0,str(root/'scripts'))
 import vf_local as vf
 import vf_compare as compare
 import vf_review as review
+import vf_playback as playback
+import vf_preview as preview
 import vf_screen as screen
 from ytframes import comparison_track, _friendly_download_error
 
@@ -113,6 +115,54 @@ class InputTests(unittest.TestCase):
         self.assertEqual(wordless([],sparse),[])
         self.assertTrue(wordless([],np.full_like(quiet,0.1)))
 
+    def test_video_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f=Path(tmp)
+            subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=cyan:s=160x90:d=2:r=25',
+                            '-f','lavfi','-i','anullsrc=r=48000:cl=stereo','-t','2','-c:v','mpeg4',
+                            '-c:a','pcm_s16le',str(f/'source.mkv')],check=True)
+            vf.save(f/'source.json',dict(video='source.mkv'))
+            meta=playback.prepare(f)
+            self.assertEqual((meta['video'],meta['frames'],meta['fps'],meta['audio']),('libx264',50,25,'aac'))
+            self.assertTrue(playback.cached(f))
+            (f/'playback.mp4').write_bytes(b'broken')
+            self.assertFalse(playback.cached(f))
+            self.assertEqual(playback.prepare(f)['frames'],50)
+
+    def test_local_preview(self):
+        import threading
+        from http.client import HTTPConnection
+        with tempfile.TemporaryDirectory() as temp:
+            f=Path(temp)
+            page=f/'review.html'
+            page.write_text('review')
+            (f/'playback.mp4').write_bytes(b'0123456789')
+            (f/'source.json').write_text('private')
+            (f/'speech.txt').symlink_to(f/'source.json')
+            with preview.server([page]) as server:
+                thread=threading.Thread(target=server.serve_forever,daemon=True)
+                thread.start()
+                prefix=next(iter(server.pages))
+                def get(file,headers=None,method='GET'):
+                    con=HTTPConnection(*server.server_address,timeout=3)
+                    con.request(method,prefix+file,headers=headers or {})
+                    res=con.getresponse()
+                    result=(res.status,res.read(),res.getheader('Content-Range'))
+                    con.close()
+                    return result
+                try:
+                    self.assertEqual(get('review.html'),(200,b'review',None))
+                    self.assertEqual(get('playback.mp4',method='HEAD'),(200,b'',None))
+                    for r,content,span in [('2-5',b'2345','2-5'),('8-',b'89','8-9'),('-1',b'9','9-9')]:
+                        self.assertEqual(get('playback.mp4',{'Range':'bytes='+r}),(206,content,'bytes '+span+'/10'))
+                    self.assertEqual(get('playback.mp4',{'Range':'bytes=11-'})[0],416)
+                    for name in ('source.json','../review.html','speech.txt','compare.html',''):
+                        self.assertEqual(get(name)[0],404)
+                    self.assertEqual(get('review.html',{'Host':'example.invalid'})[0],404)
+                finally:
+                    server.shutdown()
+                    thread.join()
+
     def test_silent_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             f=Path(tmp)
@@ -135,11 +185,20 @@ class InputTests(unittest.TestCase):
                 self.assertEqual(report['summary']['captions'],0)
                 self.assertEqual(report['summary']['speech_status'],'no_audio_track')
                 self.assertFalse(report['summary']['comparison_available'])
+                media=vf.read(f/'playback.json')
+                self.assertEqual((media['frames'],media['fps'],media['video'],media['audio']),(22,10,'copy',None))
+                self.assertTrue((f/'playback.mp4').stat().st_size)
+                self.assertIn('<video ',(f/'review.html').read_text())
                 self.assertNotIn('0개 차이', (f/'comparison.md').read_text())
                 self.assertFalse((f/'youtube.srt').exists())
                 child.reset_mock()
                 vf.run(f,VID,URL)
                 child.assert_not_called()
+                (f/'playback.mp4').unlink()
+                vf.run(f,VID,URL)
+                self.assertTrue(playback.cached(f))
+                self.assertEqual(child.call_count,1)
+                child.reset_mock()
                 (f/'speech.srt').unlink()
                 vf.run(f,VID,URL)
                 self.assertTrue((f/'speech.srt').exists())

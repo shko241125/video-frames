@@ -19,13 +19,14 @@ sys.path.insert(0, str(HERE))
 import ytframes as yt
 import vf_bundle
 import vf_sound
+import vf_playback
 
 MODELS = {"large": "mobiuslabsgmbh--faster-whisper-large-v3-turbo", "small": "Systran--faster-whisper-small"}
 VERSION = yt.__version__
 # Original 3.8.0 bundles and audio models have the same format and parameters.
-COMPATIBLE = {'3.8.0', VERSION}
-REVIEW_FORMAT = 3
-REVIEW_FILES = ('report.json','review.html','timeline.jsonl','timeline.csv','comparison.md',
+COMPATIBLE = {'3.8.0', '3.8.1', VERSION}
+REVIEW_FORMAT = 4
+REVIEW_FILES = ('playback.mp4','playback.json','report.json','review.html','timeline.jsonl','timeline.csv','comparison.md',
                 'speech.srt','speech.txt','dialogue.txt','chapters.json','vad.json',
                 'recheck.json','differences.json','candidates.json','words.json','speaker_boundaries.json')
 
@@ -233,7 +234,7 @@ def run(folder, vid, url):
                     (folder/'dialogue.txt').write_text('No speaker-linked speech detected.\n')
             step('speakers',speakers,['bundle/speakers.json','dialogue.txt'])
         step('ocr',lambda:child('vf_screen.py',folder),['screen.jsonl','video_check.json'])
-        if state.get('review_format')!=REVIEW_FORMAT:
+        if state.get('review_format')!=REVIEW_FORMAT or not vf_playback.cached(folder):
             done.pop('review',None)
         files=list(REVIEW_FILES)
         if m['audio']['available']:

@@ -8,7 +8,7 @@ says what each version changed and how it was checked. There is one commit per v
 From the repository root:
 
 ```
-zip -r video-frames-3.8.1.zip .claude-plugin skills -x '*__pycache__*'
+zip -r video-frames-3.9.0.zip .claude-plugin skills -x '*__pycache__*'
 ```
 
 ## Tests
@@ -37,3 +37,7 @@ filmed by a moving camera can be put together into one picture. It is not part o
 ## Audio controls
 
 [Paired analysis](../docs/audio-comparison.md) checks the muted container, frame hashes, OCR and captions before comparing the two runs. Keep controls, reports and raw media outside the repository.
+
+## Playback checks
+
+Run `scripts/preview` from the installed skill with absolute paths to the generated review and comparison pages. Use the printed addresses in the target app. Open the playback status, start and pause, check the changing picture, decoded frame count and text. Repeat after a seek, a timestamp link and a change of comparison mode. Verify a file without an audio track separately. A simulated DOM check covers timestamps and links only. Record which preview surface played media.
