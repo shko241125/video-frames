@@ -517,6 +517,57 @@ def snap_to_sound(segments: list, samples, rate: int = 16000) -> None:
         after = word[0]
 
 
+LINE_SECONDS = 10.0
+
+
+def split_lines(segments: list) -> list:
+    """Cut recognizer segments, which can run for half a minute, into short lines: after
+    a sentence, at a pause of 1 s, or once a line is LINE_SECONDS long. A line belongs to
+    one frame, so a long one would pile the words of several slides onto the first."""
+    out = []
+    for seg in segments:
+        line = []
+        for i, word in enumerate(seg["w"]):
+            line.append(i)
+            last = i + 1 == len(seg["w"])
+            if not last:
+                gap = seg["w"][i + 1][0] - max(seg["ends"][i], word[0])
+                long = seg["w"][i + 1][0] - seg["w"][line[0]][0] > LINE_SECONDS
+                if not (word[1].endswith((".", "?", "!", "\u3002")) or gap >= 1.0 or long):
+                    continue
+            words = [seg["w"][k] for k in line]
+            # the recognizer's own spacing: "front" + "-facing", and languages without spaces
+            text = "".join(seg["raw"][k] + ("(?)" if seg["w"][k][2] < UNSURE else "") for k in line)
+            out.append({"t": words[0][0], "d": round(max(0.0, seg["ends"][i] - words[0][0]), 2),
+                        "text": " ".join(text.split()), "w": words, "ends": [seg["ends"][k] for k in line]})
+            line = []
+        if not seg["w"]:
+            out.append(seg)
+    return out
+
+
+def near_misses(segments: list, terms: list) -> list:
+    """[(heard, term, times)]: words that look like an on-screen term but are not it.
+    Only reported, never corrected: the speaker may have meant the other word."""
+    import difflib
+    known = {p.casefold(): p for t in terms for p in t.split() if len(p) >= 4}
+    counts = {}
+    for word in (w[1] for s in segments for w in s["w"]):
+        bare = re.sub(r"^\W+|\W+$", "", re.sub(r"['\u2019]s\b", "", word))
+        if len(bare) >= 4:
+            counts[bare] = counts.get(bare, 0) + 1
+    found = []
+    for bare, times in counts.items():
+        low = bare.casefold()
+        if low in known or any(low.startswith(k) or k.startswith(low) for k in known):
+            continue
+        best = difflib.get_close_matches(low, known, n=1, cutoff=0.72)
+        # an ordinary word ("files") is no mishearing of a name ("Liles")
+        if best and not (bare.isascii() and bare.islower() and not known[best[0]].islower()):
+            found.append((bare, known[best[0]], times))
+    return sorted(found, key=lambda f: -f[2])
+
+
 def asr_segment(seg) -> dict:
     """One recognizer segment in transcript.json's shape."""
     words = [[round(w.start, 2), w.word.strip(), round(w.probability, 2)]
@@ -524,7 +575,8 @@ def asr_segment(seg) -> dict:
     text = "".join(w.word + ("(?)" if w.probability < UNSURE else "") for w in seg.words or []) or seg.text
     return {"t": words[0][0] if words else round(seg.start, 2), "d": round(seg.end - seg.start, 2),
             "text": " ".join(text.split()), "w": words,
-            "ends": [w.end for w in seg.words or [] if w.word.strip()]}
+            "ends": [w.end for w in seg.words or [] if w.word.strip()],
+            "raw": [w.word for w in seg.words or [] if w.word.strip()]}
 
 
 def cmd_transcribe(args) -> int:
@@ -588,10 +640,11 @@ def cmd_transcribe(args) -> int:
     except ValueError as exc:
         raise YtFramesError(f"the recognizer refused the request: {str(exc)[:300]}") from None
     snap_to_sound(segments, samples)
+    segments = split_lines(segments)
     for seg in segments:                                 # from the decoded span's clock to the video's
         for word in seg["w"]:
             word[0] = round(word[0] + base + first, 2)
-        del seg["ends"]
+        seg.pop("ends"), seg.pop("raw", None)
         end = seg["t"] + seg["d"] + base + first
         seg["t"] = seg["w"][0][0] if seg["w"] else round(seg["t"] + base + first, 2)
         seg["d"] = round(max(0.0, end - seg["t"]), 2)
@@ -605,6 +658,10 @@ def cmd_transcribe(args) -> int:
     unheard = [t for t in terms if t.replace(" ", "").casefold() not in heard]
     if unheard:
         print(f"hint terms not found in the speech ({len(unheard)}): {', '.join(unheard[:20])}")
+    close = near_misses(segments, terms)
+    if close:
+        print("words close to a term on screen; check each against the picture before you quote it: "
+              + ", ".join(f"{heard} x{n} ({term}?)" for heard, term, n in close[:15]))
     if partial:
         for seg in segments:
             print(f"  [{fmt_ts(seg['t'])}] {seg['text']}")

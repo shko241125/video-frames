@@ -57,6 +57,9 @@ pause too early, so `transcribe` moves such words to where the sound begins, and
 a line that starts up to 0.25 s before a new picture is grouped with that picture.
 Under constant music the pauses cannot be seen and times are less reliable.
 
+Lines are cut after a sentence, at a pause of 1 s, or at about 10 s, so that each
+sits with the picture it was spoken over.
+
 ## manifest.json
 
 | Field | Meaning |
@@ -120,9 +123,13 @@ means slow drift still adds up.
 A sample is kept when its score reaches `change_threshold_pct` and the change
 is not just a pointer, or when `max_gap` seconds have passed. Around that rule:
 
-1. **Motion mask.** Cells that change on at least half of all ticks (an inset
-   camera, a clock, a progress bar) are painted out of every comparison, as
-   long as they cover at most 20% of the picture. `sampling.motion_mask` and a
+1. **Motion mask.** Cells that change on at least half of the ticks in any
+   stretch of about two minutes (an inset camera, a clock, a progress bar) are
+   painted out of every comparison, together with the neighbouring cells that
+   change on a tenth of them. Stretches where that covers more than 20% of the
+   picture are filmed footage and add nothing; if the areas together exceed 20%,
+   only cells that are restless over the whole capture are masked. An inset that
+   changes corners masks both corners for the whole video. `sampling.motion_mask` and a
    note say where. `--no-motion-mask` turns it off.
 2. **Blank frames** are never kept. Blank means under 0.05% of pixels stray more
    than 12 levels from the median brightness, so a dark editor with a few lines

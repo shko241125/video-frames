@@ -112,6 +112,10 @@ than the threshold during that span. Pink corner brackets on the picture mark
 what is new compared with the tile before, which is usually the point of the
 frame. The caption strip is under the picture.
 
+When a talk switches to filmed footage (a question round, a camera on the
+speaker), nearly every second counts as a change and can use up most of the
+sheets. Skim those sheets; the words carry that part.
+
 `(+3 changes not shown)` means the sheet budget removed three changed samples
 after this frame, so the screen moved on in ways the sheet does not show. Do
 not describe that stretch as static: look at it with `strip` (step 4) before
@@ -156,6 +160,16 @@ You are the one who can read the screen, so give the recognizer what you read:
 
 If the package or the model cannot be fetched, say so and continue with the
 captions there are. Do not try other download sites.
+
+"words close to a term on screen" in the output are probable mishearings
+("PyLab x2 (PyLap?)"). Nothing was changed: decide from the picture and the
+sentence, and use the on-screen spelling when it fits.
+
+A transcription can turn a sentence round without marking it (a real example:
+"they shouldn't work fine" for "they should work fine"). Before you rest a claim on a
+negation, a number or a comparison, compare it with the slide and, when the
+video had captions of its own, with the same moment in `transcript.txt`; if they
+disagree, transcribe that span again without `--terms`, or say it is uncertain.
 
 A hint makes a term likelier to be heard, including where something similar was
 said. Hint terms that decide a point deserve a check against the picture and

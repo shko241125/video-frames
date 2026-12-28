@@ -33,7 +33,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 SCHEMA = "video-frames/3"
 
 # Change detection compares two grayscale thumbnails of each frame: a coarse one
@@ -54,8 +54,9 @@ CUT_PCT = 50.0           # a change this large is called a cut
 BOX_MAX_AREA = 0.35      # changed regions larger than this share of the picture are not outlined
 MASK_RATE = 0.5          # a cell that changes on this share of ticks is constant motion ...
 MASK_MAX_AREA = 0.2      # ... and is ignored, unless that would hide more than this share
+MASK_EDGE_RATE = 0.1     # around such a cell, cells that change this often belong to the same area
+MASK_WINDOW = 120        # ticks judged together, so an inset that is moved or removed is still found
 MASK_MIN_PAIRS = 8
-MASK_MAX_PAIRS = 600
 
 # What kind of video it is decides how sensitive to be and how big to draw.
 PRESETS = {
@@ -689,6 +690,31 @@ def _changed_cells(diff) -> bytes:
     return diff.point(lambda v: 255 if v > FINE_DELTA else 0).resize((SIG_W, SIG_H), Image.BOX).tobytes()
 
 
+def _restless_area(counts: list, pairs: int) -> set:
+    """Cells of one window's areas in constant motion. A speaker's shoulders move far less
+    often than the face, so each area grows from its restless core over the neighbouring
+    cells that move now and then, and is filled out to a rectangle when it is one."""
+    core = {k for k, c in enumerate(counts) if c >= MASK_RATE * pairs}
+    loose = {k for k, c in enumerate(counts) if c >= MASK_EDGE_RATE * pairs}
+    area = set()
+    while core:
+        todo = [core.pop()]
+        part = set(todo)
+        while todo:
+            x, y = todo[-1] % SIG_W, todo.pop() // SIG_W
+            for ny in range(max(0, y - 1), min(SIG_H, y + 2)):
+                for nx in range(max(0, x - 1), min(SIG_W, x + 2)):
+                    k = ny * SIG_W + nx
+                    if k in loose and k not in part:
+                        part.add(k)
+                        todo.append(k)
+        core -= part
+        xs, ys = [k % SIG_W for k in part], [k // SIG_W for k in part]
+        box = {y * SIG_W + x for y in range(min(ys), max(ys) + 1) for x in range(min(xs), max(xs) + 1)}
+        area |= box if len(part) >= 0.4 * len(box) else part
+    return area
+
+
 def find_motion_mask(sigs: list):
     """Find the part of the picture that never rests: an inset camera, a clock, a
     progress bar. Such an area changes on most ticks and would otherwise make every
@@ -701,24 +727,33 @@ def find_motion_mask(sigs: list):
     pairs = [i for i in range(1, len(sigs)) if not sigs[i].blank and not sigs[i - 1].blank]
     if len(pairs) < MASK_MIN_PAIRS:
         return None
-    pairs = pairs[::max(1, len(pairs) // MASK_MAX_PAIRS)]
-    counts = [0] * (SIG_W * SIG_H)
-    for i in pairs:
-        for k, v in enumerate(_changed_cells(_fine_diff(sigs[i - 1], sigs[i]))):
-            if v:
-                counts[k] += 1
-    need = MASK_RATE * len(pairs)
-    restless = bytes(255 if c >= need else 0 for c in counts)
-    if not any(restless):
-        return None
-    grown = Image.frombytes("L", (SIG_W, SIG_H), restless).filter(ImageFilter.MaxFilter(3)).tobytes()
-    if sum(1 for v in grown if v) > MASK_MAX_AREA * len(grown):
-        return None
-    xs = [k % SIG_W for k, v in enumerate(grown) if v]
-    ys = [k // SIG_W for k, v in enumerate(grown) if v]
-    return {"cells": grown, "area_pct": round(100.0 * len(xs) / len(grown), 1),
-            "box": [round(min(xs) / SIG_W, 4), round(min(ys) / SIG_H, 4),
-                    round((max(xs) + 1) / SIG_W, 4), round((max(ys) + 1) / SIG_H, 4)]}
+    windows = max(1, round(len(pairs) / MASK_WINDOW))
+    total, moving = [0] * (SIG_W * SIG_H), set()
+    for w in range(windows):
+        part = pairs[len(pairs) * w // windows:len(pairs) * (w + 1) // windows]
+        counts = [0] * (SIG_W * SIG_H)
+        for i in part:
+            for k, v in enumerate(_changed_cells(_fine_diff(sigs[i - 1], sigs[i]))):
+                if v:
+                    counts[k] += 1
+        total = [a + b for a, b in zip(total, counts)]
+        area = _restless_area(counts, len(part))
+        if len(area) <= MASK_MAX_AREA * len(counts):     # else this stretch is filmed footage: no inset to learn from
+            moving |= area
+    # first the areas found window by window; if those are too large, only what never rests at all
+    for cells in (moving, {k for k, c in enumerate(total) if c >= MASK_RATE * len(pairs)}):
+        if not cells:
+            continue
+        flat = bytes(255 if k in cells else 0 for k in range(SIG_W * SIG_H))
+        grown = Image.frombytes("L", (SIG_W, SIG_H), flat).filter(ImageFilter.MaxFilter(3)).tobytes()
+        if sum(1 for v in grown if v) > MASK_MAX_AREA * len(grown):
+            continue
+        xs = [k % SIG_W for k, v in enumerate(grown) if v]
+        ys = [k // SIG_W for k, v in enumerate(grown) if v]
+        return {"cells": grown, "area_pct": round(100.0 * len(xs) / len(grown), 1),
+                "box": [round(min(xs) / SIG_W, 4), round(min(ys) / SIG_H, 4),
+                        round((max(xs) + 1) / SIG_W, 4), round((max(ys) + 1) / SIG_H, 4)]}
+    return None
 
 
 def apply_motion_mask(sigs: list, mask: dict) -> None:
@@ -1273,6 +1308,8 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
         last_t = times[-1]
         span_end = end if end is not None else (duration if duration is not None else last_t + step)
         span_end = max(span_end, last_t)
+        # a download that was cut off still announces its full length
+        cut_at = last_t + step if span_end - (last_t + step) > max(3.0, 2 * step) else None
 
         print(f"[3/6] comparing {len(sampled)} frames ...")
         sigs = [signature(f["path"]) for f in sampled]
@@ -1293,7 +1330,7 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
                 nxt = kept[n]
                 until = times[nxt["from"]] if nxt.get("from") is not None else times[nxt["i"]]
             else:
-                until = span_end
+                until = cut_at or span_end
             gap = next((b for b in blank_times if src["t"] < b < until), None)
             if gap is not None:
                 until = gap                     # the screen went blank before the next kept frame
@@ -1422,6 +1459,10 @@ def make_bundle(video: Path, meta: dict, subs, sub_info, out_dir: Path, opts) ->
                      "the strongest change in each time slot was kept. A frame whose skipped_changes is "
                      "not zero was followed by changes that are not on the sheets"
                      + (" (the proxy video still has them)." if proxy["available"] else "."))
+    if cut_at:
+        notes.append(f"The picture ends at {fmt_ts(cut_at)} although the file says it lasts until {fmt_ts(span_end)}. "
+                     "The file is probably incomplete: nothing after that point is in this bundle.")
+        print(f"  warning: {notes[-1]}", file=sys.stderr)
     if mask:
         notes.append(f"An area that moves almost every second ({mask['area_pct']}% of the picture, box "
                      f"{mask['box']} as fractions x0,y0,x1,y1) was ignored when choosing frames; it looks like an "
