@@ -12,12 +12,14 @@
     vf_bundle.py crop DIR FRAME [--box x0,y0,x1,y1] [-o OUT.jpg]
     vf_bundle.py transcribe DIR [--terms FILE] [--lang ko] [--start T --end T]
     vf_bundle.py words DIR START END
+    vf_bundle.py clip DIR START END [-o OUT.mp4]
 
 zoom shows kept frames larger. strip and still read the proxy video, which holds
 every sampled second, so they also show moments between kept frames. crop
 enlarges the part of a frame that changed. transcribe turns the bundle's sound
 into text with word times, using the terms you read on screen as hints; words
-lists each word of a span next to the frame it was spoken over.
+lists each word of a span next to the frame it was spoken over. clip plays a span
+back: a short video of the screen with its sound.
 
 A bundle comes from someone else's machine, so `open` treats it as untrusted:
 only the expected file names are extracted, sizes are capped while reading, and
@@ -176,6 +178,7 @@ def use_asr(manifest: dict, asr: dict) -> None:
     before = manifest["transcript"]
     manifest["transcript"] = {"available": bool(segments), "segments": len(segments), "kind": "asr",
                               "lang": asr.get("lang"), "model": asr.get("model"), "word_times": True,
+                              "near": asr.get("near") or [],
                               "drawn_on_sheets": before.get("drawn_on_sheets", False),
                               "replaces": before.get("kind") if before.get("available") else None}
 
@@ -425,11 +428,19 @@ def cmd_find(args) -> int:
         print("this bundle has no captions to search")
         return 0
     words = [w.casefold() for w in args.query.split() if w]
-    hits = [s for s in segments if all(w in s["text"].casefold() for w in words)]
+    # after `transcribe`, a term also finds the misheard spellings that were reported for it
+    near = {}
+    for heard, term in manifest["transcript"].get("near") or []:
+        near.setdefault(term.casefold(), []).append(heard.casefold())
+    spellings = {w: [w] + near.get(w, []) for w in words}
+    also = sorted({x for v in spellings.values() for x in v[1:]})
+    hits = [s for s in segments if all(any(x in s["text"].casefold() for x in v) for v in spellings.values())]
+    if also:
+        print(f"also looked for: {', '.join(also)}")
     print(f"{len(hits)} caption line(s) contain {args.query!r}" + (f"; showing {args.max}" if len(hits) > args.max else ""))
     for seg in hits[:args.max]:
         # with word times, point at the word itself: a long line can start on an earlier frame
-        t = next((w[0] for w in seg.get("w") or [] if words and words[0] in w[1].casefold()), seg["t"])
+        t = next((w[0] for w in seg.get("w") or [] if words and any(x in w[1].casefold() for x in spellings[words[0]])), seg["t"])
         fr = frame_at(manifest, t)
         print(f"  [{fmt_ts(t)}] frame #{fr['n']:03d} sheet {fr['sheet']}: {seg['text']}")
     return 0
@@ -550,9 +561,12 @@ def near_misses(segments: list, terms: list) -> list:
     """[(heard, term, times)]: words that look like an on-screen term but are not it.
     Only reported, never corrected: the speaker may have meant the other word."""
     import difflib
-    known = {p.casefold(): p for t in terms for p in t.split() if len(p) >= 4}
+    # an ordinary word inside a longer term ("ground" in "ground range") is not a name to look out for
+    known = {p.casefold(): p for t in terms for p in t.split()
+             if len(p) >= 4 and not (" " in t and p.isascii() and p.islower())}
     counts = {}
-    for word in (w[1] for s in segments for w in s["w"]):
+    # a capital at the start of a line ("More") says nothing about the word being a name
+    for word in (w[1].lower() if n == 0 and w[1].istitle() else w[1] for s in segments for n, w in enumerate(s["w"])):
         bare = re.sub(r"^\W+|\W+$", "", re.sub(r"['\u2019]s\b", "", word))
         if len(bare) >= 4:
             counts[bare] = counts.get(bare, 0) + 1
@@ -667,7 +681,8 @@ def cmd_transcribe(args) -> int:
             print(f"  [{fmt_ts(seg['t'])}] {seg['text']}")
         print("this was a trial of one span, so nothing was saved; run without --start/--end for the whole sound")
         return 0
-    asr = {"model": args.model, "lang": info.language, "terms": terms, "segments": segments}
+    asr = {"model": args.model, "lang": info.language, "terms": terms, "near": [[h, t] for h, t, _ in close],
+           "segments": segments}
     (bundle / ASR_NAME).write_text(json.dumps(asr, ensure_ascii=False), encoding="utf-8")
     manifest = load(bundle)
     lines = []
@@ -887,6 +902,107 @@ def cmd_strip(args) -> int:
     return 0
 
 
+def screen_at(bundle: Path, manifest: dict, t: float, out: Path) -> bool:
+    """Write the screen at time t as a JPEG: the sharp kept frame when it still stood for
+    the screen then, else that second from the proxy, else the nearest kept frame."""
+    from PIL import Image
+    fr = frame_at(manifest, t)
+    sharp = bundle / fr["file"] if fr.get("file") else None
+    if sharp and not sharp.is_file():
+        sharp = None
+    holds = not (fr.get("skipped_changes") or 0) and t <= fr["until"] + 1e-6
+    source, tmp = sharp if holds else None, None
+    try:
+        if source is None:
+            try:
+                proxy, ticks = _proxy(bundle, manifest)
+                tmp = tempfile.TemporaryDirectory(prefix="vf_screen_")
+                tick = _tick_of(manifest, t, ticks)
+                source = proxy_frames(proxy, tick, tick, Path(tmp.name))[0]
+            except YtFramesError:
+                source = sharp
+        if source is None:
+            return False
+        with Image.open(source) as im:
+            save_image(im.convert("RGB"), out, 85)
+        return True
+    finally:
+        if tmp:
+            tmp.cleanup()
+
+
+def cmd_clip(args) -> int:
+    from PIL import Image
+    bundle = Path(args.dir)
+    manifest = load(bundle)
+    smp = manifest["sampling"]
+    start, end = max(parse_ts(args.start), smp["start"]), min(parse_ts(args.end), smp["end"])
+    if end <= start:
+        raise YtFramesError(f"that span is empty or outside the capture ({fmt_ts(smp['start'])} - {fmt_ts(smp['end'])})")
+    if end - start > 600:
+        raise YtFramesError("a clip can be at most 10 minutes long")
+    if not shutil.which("ffmpeg"):
+        raise YtFramesError("ffmpeg is needed to make a clip and was not found")
+    entry = manifest.get("audio") or {}
+    sound = bundle / entry["file"] if entry.get("available") and entry.get("file") in AUDIO_NAMES else None
+    if sound and not (sound.is_file() and _is_audio(sound)):
+        sound = None
+    out = Path(args.out) if args.out else bundle / f"clip_{int(start):06d}_{int(end):06d}.mp4"
+    # the screen changes only where a sampled second does, so one picture per second is enough
+    marks = [start] + [float(t) for t in range(int(start) + 1, int(end) + 1) if t < end - 0.05]
+    with tempfile.TemporaryDirectory(prefix="vf_clip_") as tmp:
+        size, listing, last, seconds, base = None, [], None, [], 0
+        try:                                             # all proxy seconds at once: one ffmpeg run, not hundreds
+            proxy, ticks = _proxy(bundle, manifest)
+            base = _tick_of(manifest, start, ticks)
+            seconds = proxy_frames(proxy, base, _tick_of(manifest, end, ticks), Path(tmp) / "proxy")
+        except YtFramesError:
+            pass
+        # the size of the sharp frames, also when the clip opens on a small proxy picture
+        for fr in manifest["frames"]:
+            if fr.get("file") and (bundle / fr["file"]).is_file():
+                with Image.open(bundle / fr["file"]) as im:
+                    size = (im.width // 2 * 2, im.height // 2 * 2)
+                break
+        for k, t in enumerate(marks):
+            shot = Path(tmp) / f"{k:04d}.jpg"
+            fr = frame_at(manifest, t)
+            sharp = bundle / fr["file"] if fr.get("file") and (bundle / fr["file"]).is_file() else None
+            still = bool(sharp) and not (fr.get("skipped_changes") or 0) and t <= fr["until"] + 1e-6
+            if not (last and still and last[0] == fr["n"]):
+                pick = _tick_of(manifest, t, base + len(seconds)) - base if seconds else 0
+                source = sharp if still or not seconds else seconds[pick]
+                if source is None:
+                    raise YtFramesError("there is no picture for that span in this folder")
+                with Image.open(source) as im:
+                    save_image(im.convert("RGB"), shot, 88)
+                with Image.open(shot) as im:
+                    size = size or (im.width // 2 * 2, im.height // 2 * 2)
+                    if im.size != size:
+                        im.convert("RGB").resize(size, Image.LANCZOS).save(shot, quality=88)
+                last = (fr["n"] if still else None, shot)
+            hold = (marks[k + 1] if k + 1 < len(marks) else end) - t
+            listing.append(f"file '{last[1].name}'\nduration {hold:.3f}\n")
+        listing.append(f"file '{last[1].name}'\n")
+        (Path(tmp) / "list.txt").write_text("".join(listing), encoding="utf-8")
+        cmd = [shutil.which("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+               "-f", "concat", "-safe", "1", "-i", str(Path(tmp) / "list.txt")]
+        if sound:
+            cmd += ["-f", "ogg" if sound.suffix == ".opus" else "mov", "-protocol_whitelist", "file",
+                    "-ss", f"{start - float(entry['start']):.3f}", "-i", str(sound), "-map", "0:v", "-map", "1:a",
+                    "-c:a", "aac", "-b:a", "64k", "-ar", "44100"]
+        cmd += ["-t", f"{end - start:.3f}", "-vf", "fps=10,format=yuv420p", "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "24", "-movflags", "+faststart", str(out)]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if proc.returncode != 0 or not out.is_file():
+        tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+        raise YtFramesError("could not make the clip" + (":\n  " + "\n  ".join(tail) if tail else ""))
+    print(f"clip {fmt_ts(start)} - {fmt_ts(end)}: {out}  ({out.stat().st_size / 1048576:.1f} MB, "
+          + ("with sound)" if sound else "NO SOUND: it is not in this bundle)"))
+    print("the picture moves once per second; the sound is continuous")
+    return 0
+
+
 def cmd_crop(args) -> int:
     from PIL import Image
     bundle = Path(args.dir)
@@ -1002,6 +1118,12 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("start")
     a.add_argument("end")
     a.set_defaults(func=cmd_words)
+    a = sub.add_parser("clip", help="a span of up to 10 minutes as a small video with sound, to send to the user")
+    a.add_argument("dir")
+    a.add_argument("start")
+    a.add_argument("end")
+    a.add_argument("-o", "--out", default=None)
+    a.set_defaults(func=cmd_clip)
     return p
 
 
