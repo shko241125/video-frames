@@ -35,7 +35,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-__version__ = "3.9.0"
+__version__ = "3.9.1"
 SCHEMA = "video-frames/3"
 
 # Change detection compares two grayscale thumbnails of each frame: a coarse one

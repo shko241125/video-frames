@@ -152,6 +152,9 @@ class InputTests(unittest.TestCase):
                     return result
                 try:
                     self.assertEqual(get('review.html'),(200,b'review',None))
+                    self.assertEqual(get('watch'),(200,b'review',None))
+                    self.assertEqual(get('validation')[0],404)
+                    self.assertEqual(get('report')[0],404)
                     self.assertEqual(get('playback.mp4',method='HEAD'),(200,b'',None))
                     for r,content,span in [('2-5',b'2345','2-5'),('8-',b'89','8-9'),('-1',b'9','9-9')]:
                         self.assertEqual(get('playback.mp4',{'Range':'bytes='+r}),(206,content,'bytes '+span+'/10'))
@@ -162,6 +165,41 @@ class InputTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     thread.join()
+
+    def test_inline_reports(self):
+        import io
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp).resolve()
+            review = f/'review.html'
+            review.write_text('<head></head><body><a target="_blank" href="comparison.md">open</a></body>')
+            (f/'comparison.md').write_text('# Result\n\n[00:01](bundle/frames/f_000001.jpg)')
+            report = f/'validation.md'
+            report.write_text(f'# Check\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n[Go]({review})\n'
+                              '[Bad](javascript:alert) [Other](/unrelated/review.html)\n<script>bad()</script>')
+            with preview.server([review], validation=report) as httpd:
+                prefix = next(iter(httpd.pages))
+                entries = httpd.views
+                self.assertEqual(set(entries), {prefix+k for k in ('watch','report','validation')})
+                self.assertIn(b'href="report"', entries[prefix+'watch'])
+                self.assertNotIn(b'_blank', entries[prefix+'watch'])
+                self.assertIn(b'href="watch#t=1"', entries[prefix+'report'])
+                page = entries[prefix+'validation'].decode()
+                self.assertIn('<table>', page)
+                self.assertIn('href="watch">Go', page)
+                self.assertIn('&lt;script&gt;', page)
+                for token in ('javascript:', '/unrelated', '<script>bad()', str(f)):
+                    self.assertNotIn(token, page)
+            with preview.server([review]) as httpd:
+                self.assertFalse(any(k.endswith('validation') for k in httpd.views))
+            with patch.object(Path, 'home', return_value=f):
+                logs = []
+                for _ in range(2):
+                    with redirect_stdout(io.StringIO()) as lines:
+                        preview.reusable([review], report, 0)
+                        logs.append(lines.getvalue())
+                self.assertEqual(logs[0], logs[1])
+                self.assertIn('/0/validation', logs[0])
 
     def test_silent_cache(self):
         with tempfile.TemporaryDirectory() as tmp:

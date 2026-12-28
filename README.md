@@ -1,4 +1,4 @@
-# video-frames 3.9.0
+# video-frames 3.9.1
 
 YouTube 영상 링크를 하나 보내면 Mac에서 초당 한 장씩 전체 화면을 저장하고, 원음 전사·화자 구분·자막·화면 하단 문자를 시간순으로 대조합니다. 전사가 불확실한 구간은 다른 음성 모델로 재검토합니다. 분석 결과는 작업 폴더에 남습니다.
 
@@ -25,9 +25,9 @@ skills/video-frames/scripts/analyze 'https://youtu.be/VIDEO_ID_11'
 ### 앱에서 재생하기
 
 ```sh
-skills/video-frames/scripts/preview ytframes_out/VIDEO_ID_11/review.html
+skills/video-frames/scripts/preview --reuse-address ytframes_out/VIDEO_ID_11/review.html
 ```
 
-출력된 주소를 같은 Mac의 앱 내부 브라우저에서 엽니다. 원본 속도의 `playback.mp4`와 1fps로 읽은 OCR, 원음 전사, 추정 화자, YouTube 자막이 같은 재생 시각을 따릅니다. 소리가 없는 영상도 재생됩니다. 분석 데이터와 미디어는 Mac에 남습니다. 서버는 마지막 요청 후 120분 뒤 종료됩니다. 로컬 브라우저에서 HTML 파일을 직접 열려면 결과 폴더를 함께 보관하세요.
+출력된 `/watch`와 `/report` 주소를 같은 Mac의 앱 내부 브라우저에서 엽니다. 별도 검증 문서를 함께 보려면 `--validation validation.md`를 추가합니다. 같은 보고서에서 영상과 문서를 오갈 때는 상단 메뉴를 이용하세요. 서버가 종료되면 같은 명령을 실행해 기존 주소를 복구할 수 있습니다. 해당 포트를 쓸 수 없으면 `--reuse-address`를 생략합니다. 원본 속도의 `playback.mp4`와 1fps로 읽은 OCR, 원음 전사, 추정 화자, YouTube 자막이 같은 재생 시각을 따릅니다. 소리가 없는 영상도 재생됩니다. 분석 데이터와 미디어는 Mac에 남습니다. 서버는 마지막 요청 후 120분 뒤 종료됩니다. 로컬 브라우저에서 HTML 파일을 직접 열려면 결과 폴더를 함께 보관하세요.
 
 [스킬 사용법](skills/video-frames/SKILL.md) · [환경과 결과 파일](skills/video-frames/references/local-analysis.md) · [음성 유무 비교 방법](docs/audio-comparison.md) · [변경 기록](docs/버전별_정리.md) · [테스트](dev/README.md)

@@ -8,7 +8,7 @@ says what each version changed and how it was checked. There is one commit per v
 From the repository root:
 
 ```
-zip -r video-frames-3.9.0.zip .claude-plugin skills -x '*__pycache__*'
+zip -r video-frames-3.9.1.zip .claude-plugin skills -x '*__pycache__*'
 ```
 
 ## Tests

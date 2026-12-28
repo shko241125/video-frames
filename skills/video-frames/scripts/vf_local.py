@@ -24,7 +24,7 @@ import vf_playback
 MODELS = {"large": "mobiuslabsgmbh--faster-whisper-large-v3-turbo", "small": "Systran--faster-whisper-small"}
 VERSION = yt.__version__
 # Original 3.8.0 bundles and audio models have the same format and parameters.
-COMPATIBLE = {'3.8.0', '3.8.1', VERSION}
+COMPATIBLE = {'3.8.0', '3.8.1', '3.9.0', VERSION}
 REVIEW_FORMAT = 4
 REVIEW_FILES = ('playback.mp4','playback.json','report.json','review.html','timeline.jsonl','timeline.csv','comparison.md',
                 'speech.srt','speech.txt','dialogue.txt','chapters.json','vad.json',
