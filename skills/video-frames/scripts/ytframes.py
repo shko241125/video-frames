@@ -35,7 +35,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-__version__ = "3.7.0"
+__version__ = "3.7.1"
 SCHEMA = "video-frames/3"
 
 # Change detection compares two grayscale thumbnails of each frame: a coarse one
@@ -297,17 +297,25 @@ def choose_subtitle(info: dict, prefs: list):
             return key, "manual"
     if manual:
         return sorted(manual)[0], "manual"
-    for key in sorted(auto):
-        if key.lower().endswith("-orig"):
-            return key, "auto"
-    if original:
-        key = match(auto, original)
-        if key:
-            return key, "auto"
-    # yt-dlp marks machine translations with a tlang= parameter in the track URL
-    for key in sorted(auto):
+    # A video with dubbed sound has one "-orig" track for every dub ("en-orig", "ja-orig", "ko-orig"):
+    # only the one in the video's own language goes with the sound that is fetched. yt-dlp marks
+    # machine translations with a tlang= parameter in the track URL.
+    def heard(key: str) -> bool:
         urls = [str(f.get("url") or "") for f in auto[key] if isinstance(f, dict)]
-        if urls and not any("tlang=" in u for u in urls):
+        return bool(urls) and not any("tlang=" in u for u in urls)
+
+    spoken = [key for key in sorted(auto) if key.lower().endswith("-orig")]
+    if original:
+        own = [key for key in spoken + sorted(k for k in auto if k not in spoken and heard(k))
+               if key.lower().split("-")[0] == original.split("-")[0]]
+        if own:
+            return own[0], "auto"
+        if len(spoken) != 1:                    # several dubs and none is the video's: do not guess
+            return None
+    if spoken:
+        return spoken[0], "auto"
+    for key in sorted(auto):
+        if heard(key):
             return key, "auto"
     return None
 

@@ -8,7 +8,7 @@ says what each version changed and how it was checked. There is one commit per v
 From the repository root:
 
 ```
-zip -r video-frames-3.7.0.zip .claude-plugin skills -x '*__pycache__*'
+zip -r video-frames-3.7.1.zip .claude-plugin skills -x '*__pycache__*'
 ```
 
 ## Tests
@@ -18,6 +18,8 @@ Run each from an empty working folder, because they write files there.
 | Script | Needs |
 |---|---|
 | `tests/sp.py`, `tests/sched.py`, `tests/shots.py` | nothing more than the skill itself |
+| `tests/captions.py` | nothing more than the skill itself; which caption track is taken from a video with several |
+| `tests/score.py KEY transcript.json --diff --loose --names FILE` | an answer key written by hand; counts wrong characters in a transcription |
 | `tests/focus.py` | numpy |
 | `tests/syn3.py SEED white\|green\|faint` | a folder named `o2` in the working folder; draws a board with a known answer |
 | `tests/unit.py`, `sync.py`, `neg.py`, `ankitest.py`, `audit.py`, `cp.py`, `cmpb.py` | bundles and recordings made from real lectures. They are not in this repository, because they belong to their owners, so these scripts are kept for reference |

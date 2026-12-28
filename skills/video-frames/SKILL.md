@@ -154,7 +154,8 @@ rest.
 
 Captions are fetched by default: the uploader's subtitles when they exist,
 otherwise the automatic captions in the video's own language (never a machine
-translation). If the video has none, or they could not be downloaded, transcribe
+translation, and not those of a dubbed sound track). If `CAPTIONS` still shows another
+language than the one on screen or in `SOUND`, transcribe instead of quoting them. If the video has none, or they could not be downloaded, transcribe
 the sound (step 3b). With neither captions nor sound, say so plainly: the bundle
 then records only what was shown. `--subs FILE` accepts
 .vtt, .srt, .json3 and plain text with a time at the start of each line, so a
@@ -316,7 +317,13 @@ A transcription can turn a sentence round without marking it (a real example:
 negation, a number or a comparison, compare it with the slide and, when the
 video had captions of its own, with the same moment in `transcript.txt`; if they
 disagree, transcribe that span again without `--terms`, or say it is uncertain. The
-screen decides, not the second run: that can be the worse one.
+screen decides, not the second run: that can be the worse one. Ordinals and numbers
+slip most quietly (real examples, both right in the site's captions: "tenth" written as
+"second", "20-day average" as "21").
+
+Some videos carry subtitles inside the picture, in the language spoken. Those are the
+maker's own words, so for a name, a number or a quotation read them there (`still` or
+`zoom`) and prefer them to any transcription.
 
 A hint makes a term likelier to be heard, including where something similar was
 said. Hint terms that decide a point deserve a check against the picture and
